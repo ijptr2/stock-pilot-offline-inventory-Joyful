@@ -56,6 +56,55 @@ export interface StockTransaction {
   reason?: string;
   createdBy: string;
   createdAt: string;
+  // Set when the stock-in came from receiving an import container
+  containerId?: string;
+  containerRef?: string;
+}
+
+// ---------- Import containers ----------
+export enum ContainerStatus {
+  DRAFT = 'DRAFT',
+  RECEIVED = 'RECEIVED'
+}
+
+// Unit the line's quantities are counted in; converted to pieces when received
+export type LineCountUnit = 'PIECE' | 'BOX' | 'CARTON';
+
+export interface ContainerLine {
+  id: string;                  // stable line id (for React keys and resuming a receive)
+  itemId: string | null;       // existing item, or null for a new item created on receive
+  name: string;
+  // Only used when creating a new item
+  unit?: StockItemUnit;
+  packingPerUnit?: number;
+  cartonSize?: number;
+  boxSize?: number;
+  countIn: LineCountUnit;
+  expectedQty: number | null;  // what the supplier says was shipped (in countIn units)
+  receivedQty: number | null;  // what was actually counted (in countIn units)
+  // Filled in when the line is received
+  received?: boolean;
+  receivedPieces?: number;
+  stockBefore?: number;        // item quantity just before this line was received
+  transactionId?: string;
+}
+
+export interface Container {
+  id: string;
+  reference: string;           // container / BL / shipment number
+  supplier: string;
+  expectedArrival: string;     // YYYY-MM-DD (optional, '' when unknown)
+  notes: string;
+  status: ContainerStatus;
+  lines: ContainerLine[];
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  receivedAt?: string;
+  receivedBy?: string;
+  // Summary kept on the document so the list page needs no extra reads
+  lineCount: number;
+  discrepancyCount: number;
 }
 
 export interface StockItem {

@@ -31,7 +31,8 @@ const toTransaction = (id: string, data: any): StockTransaction => ({
   newQuantity: data.newQuantity,
   reason: data.reason,
   createdBy: data.createdBy,
-  createdAt: timestampToISO(data.createdAt)
+  createdAt: timestampToISO(data.createdAt),
+  ...(data.containerId ? { containerId: data.containerId, containerRef: data.containerRef } : {})
 });
 
 const newestFirst = (a: StockTransaction, b: StockTransaction) =>

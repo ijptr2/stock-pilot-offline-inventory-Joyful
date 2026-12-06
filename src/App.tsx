@@ -5,13 +5,14 @@ import { firebaseAuthService, firebaseStockService } from './services/firebaseSe
 import { APP_NAME } from './constants';
 import { onQuotaExceeded, nextQuotaReset } from './utils/firebaseUtils';
 import { firebaseConfigError } from './firebase';
-import { Spinner, ListBulletIcon, ChartBarIcon, UserGroupIcon, Bars3Icon, XMarkIcon } from './components';
+import { Spinner, ListBulletIcon, ChartBarIcon, UserGroupIcon, Bars3Icon, XMarkIcon, TruckIcon } from './components';
 
 // Lazy load page components for better code splitting
 const AuthPage = React.lazy(() => import('./AuthPage'));
 const StockPage = React.lazy(() => import('./StockPage'));
 const DashboardPage = React.lazy(() => import('./DashboardPage'));
 const UserManagementPage = React.lazy(() => import('./UserManagementPage'));
+const ContainersPage = React.lazy(() => import('./ContainersPage'));
 
 // Loading component for lazy-loaded pages
 const PageLoader: React.FC = () => (
@@ -202,12 +203,13 @@ const ProtectedRoute: React.FC<{
   children: ReactNode;
   currentUser: User | null;
   requiredRole?: UserRole;
-}> = ({ children, currentUser, requiredRole }) => {
+  allowedRoles?: UserRole[];
+}> = ({ children, currentUser, requiredRole, allowedRoles }) => {
   if (!currentUser) {
     return <Navigate to="/auth" replace />;
   }
 
-  if (requiredRole && currentUser.role !== requiredRole) {
+  if ((requiredRole && currentUser.role !== requiredRole) || (allowedRoles && !allowedRoles.includes(currentUser.role))) {
     return <Navigate to="/stock" replace />;
   }
 
@@ -222,7 +224,7 @@ const Header: React.FC = () => {
 
   if (!currentUser) return null;
 
-  const isActive = (path: string) => location.pathname === path;
+  const isActive = (path: string) => location.pathname === path || location.pathname.startsWith(`${path}/`);
   const linkClasses = (path: string) => 
     `flex items-center px-3 py-2 rounded-md text-sm font-medium transition-colors duration-200 ${
       isActive(path) 
@@ -233,6 +235,7 @@ const Header: React.FC = () => {
   // Role-based navigation logic
   const canAccessDashboard = currentUser.role === UserRole.ADMIN;
   const canAccessUsers = currentUser.role === UserRole.ADMIN;
+  const canAccessContainers = [UserRole.ADMIN, UserRole.USER].includes(currentUser.role);
   const canAccessStock = [UserRole.ADMIN, UserRole.USER, UserRole.VIEWER, UserRole.STOCKIN, UserRole.STOCKOUT].includes(currentUser.role);
 
   const closeMobileMenu = () => setIsMobileMenuOpen(false);
@@ -250,6 +253,13 @@ const Header: React.FC = () => {
                 <Link to="/stock" className={linkClasses('/stock')}>
                   <ListBulletIcon />
                   <span className="ml-2">Stock</span>
+                </Link>
+              )}
+
+              {canAccessContainers && (
+                <Link to="/containers" className={linkClasses('/containers')}>
+                  <TruckIcon />
+                  <span className="ml-2">Containers</span>
                 </Link>
               )}
               
@@ -310,6 +320,19 @@ const Header: React.FC = () => {
                   <div className="flex items-center">
                     <ListBulletIcon />
                     <span className="ml-2">Stock</span>
+                  </div>
+                </Link>
+              )}
+
+              {canAccessContainers && (
+                <Link
+                  to="/containers"
+                  className={`block px-3 py-2 rounded-md text-base font-medium transition-colors duration-200 ${linkClasses('/containers')}`}
+                  onClick={closeMobileMenu}
+                >
+                  <div className="flex items-center">
+                    <TruckIcon />
+                    <span className="ml-2">Containers</span>
                   </div>
                 </Link>
               )}
@@ -452,6 +475,18 @@ const AppContent: React.FC = () => {
               } 
             />
             
+            {['/containers', '/containers/:containerId'].map(path => (
+              <Route
+                key={path}
+                path={path}
+                element={
+                  <ProtectedRoute currentUser={currentUser} allowedRoles={[UserRole.ADMIN, UserRole.USER]}>
+                    <ContainersPage />
+                  </ProtectedRoute>
+                }
+              />
+            ))}
+
             <Route 
               path="/dashboard" 
               element={
