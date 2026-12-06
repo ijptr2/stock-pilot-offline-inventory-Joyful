@@ -30,3 +30,6 @@ dist-ssr
 *.sln
 *.sw?
 .env
+
+# Firebase CLI deploy cache
+.firebase/
