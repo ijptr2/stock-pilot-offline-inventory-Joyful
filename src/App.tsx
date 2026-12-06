@@ -1,8 +1,10 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode, Suspense } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, ReactNode, Suspense } from 'react';
 import { HashRouter, Routes, Route, Link, useLocation, Navigate } from 'react-router-dom';
 import { User, AuthContextType, UserRole } from './types';
 import { firebaseAuthService, firebaseStockService } from './services/firebaseService';
 import { APP_NAME } from './constants';
+import { onQuotaExceeded, nextQuotaReset } from './utils/firebaseUtils';
+import { firebaseConfigError } from './firebase';
 import { Spinner, ListBulletIcon, ChartBarIcon, UserGroupIcon, Bars3Icon, XMarkIcon } from './components';
 
 // Lazy load page components for better code splitting
@@ -38,32 +40,22 @@ const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [isAuthOperationLoading, setIsAuthOperationLoading] = useState(false);
   const [isInitialAuthLoading, setIsInitialAuthLoading] = useState(true);
   const [showTimeoutWarning, setShowTimeoutWarning] = useState(false);
-  const [lastActivity, setLastActivity] = useState(Date.now());
+  // A ref, not state: activity events fire constantly (mousemove) and must not re-render the app
+  const lastActivityRef = useRef(Date.now());
+  const showTimeoutWarningRef = useRef(false);
 
   // Session timeout configuration (45 minutes)
   const SESSION_TIMEOUT = 45 * 60 * 1000; // 45 minutes in milliseconds
   const WARNING_TIME = 5 * 60 * 1000; // 5 minutes warning
 
   useEffect(() => {
-    // Initialize Firebase services
-    const initializeServices = async () => {
-      try {
-        await firebaseAuthService.init();
-        await firebaseStockService.init();
-      } catch (error) {
-        console.log('Firebase services initialization failed:', error);
-        // Firebase services initialization failed
-      }
-    };
-
     // Check for existing user session on app load
     const checkUser = async () => {
       try {
-        await initializeServices();
         const user = await firebaseAuthService.getCurrentUser();
         setCurrentUser(user);
         if (user) {
-          setLastActivity(Date.now());
+          lastActivityRef.current = Date.now();
         }
       } catch (error) {
         setCurrentUser(null);
@@ -80,8 +72,8 @@ const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     if (!currentUser) return;
 
     const updateActivity = () => {
-      setLastActivity(Date.now());
-      setShowTimeoutWarning(false);
+      lastActivityRef.current = Date.now();
+      // Activity alone does not dismiss an open warning; the user must click "Extend Session"
     };
 
     const events = ['mousedown', 'mousemove', 'keypress', 'scroll', 'touchstart', 'click'];
@@ -101,14 +93,14 @@ const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     if (!currentUser) return;
 
     const checkSessionTimeout = () => {
-      const timeSinceActivity = Date.now() - lastActivity;
+      const timeSinceActivity = Date.now() - lastActivityRef.current;
       const timeUntilTimeout = SESSION_TIMEOUT - timeSinceActivity;
 
       if (timeUntilTimeout <= 0) {
         // Session expired
         logout();
-      } else if (timeUntilTimeout <= WARNING_TIME && !showTimeoutWarning) {
-        // Show warning
+      } else if (timeUntilTimeout <= WARNING_TIME && !showTimeoutWarningRef.current) {
+        showTimeoutWarningRef.current = true;
         setShowTimeoutWarning(true);
       }
     };
@@ -116,15 +108,16 @@ const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     const interval = setInterval(checkSessionTimeout, 1000); // Check every second
 
     return () => clearInterval(interval);
-  }, [currentUser, lastActivity, showTimeoutWarning]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser]);
 
   const login = async (username: string, password: string): Promise<boolean> => {
     setIsAuthOperationLoading(true);
     try {
       const user = await firebaseAuthService.login(username, password);
       if (user) {
+        lastActivityRef.current = Date.now();
         setCurrentUser(user);
-        setLastActivity(Date.now());
         return true;
       }
       return false;
@@ -136,13 +129,15 @@ const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const logout = () => {
     firebaseAuthService.logout();
     setCurrentUser(null);
+    showTimeoutWarningRef.current = false;
     setShowTimeoutWarning(false);
     // Force redirect to login page
     window.location.hash = '#/auth';
   };
 
   const extendSession = () => {
-    setLastActivity(Date.now());
+    lastActivityRef.current = Date.now();
+    showTimeoutWarningRef.current = false;
     setShowTimeoutWarning(false);
   };
 
@@ -384,6 +379,21 @@ const Footer: React.FC = () => {
   );
 };
 
+// Shown when Firestore reports the free plan's daily quota is used up (HTTP 429)
+const QuotaBanner: React.FC = () => {
+  const [exceeded, setExceeded] = useState(false);
+  useEffect(() => onQuotaExceeded(() => setExceeded(true)), []);
+  if (!exceeded) return null;
+  const reset = nextQuotaReset().toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+  return (
+    <div className="bg-red-600 text-white text-sm px-4 py-3 text-center" role="alert">
+      <span className="font-semibold">Daily database limit reached.</span>{' '}
+      The free Firebase plan allows a fixed number of reads and writes per day, and today's are used up.
+      Saving and loading data will fail until the limit resets around <span className="font-semibold">{reset}</span>.
+    </div>
+  );
+};
+
 // Main App Component
 const App: React.FC = () => {
   return (
@@ -399,6 +409,17 @@ const App: React.FC = () => {
 const AppContent: React.FC = () => {
   const { currentUser, isInitialAuthLoading } = useAuth();
 
+  if (firebaseConfigError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-secondary-50 p-4">
+        <div className="max-w-lg bg-white border border-red-200 rounded-lg shadow p-6" role="alert">
+          <h1 className="text-lg font-semibold text-red-700">App is not configured</h1>
+          <p className="mt-2 text-sm text-secondary-700">{firebaseConfigError}</p>
+        </div>
+      </div>
+    );
+  }
+
   if (isInitialAuthLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-secondary-50">
@@ -412,6 +433,7 @@ const AppContent: React.FC = () => {
 
   return (
     <div className="min-h-screen flex flex-col bg-secondary-50">
+      <QuotaBanner />
       <Header />
       <main className="flex-1 max-w-7xl w-full mx-auto py-6 px-4 sm:px-6 lg:px-8">
         <Suspense fallback={<PageLoader />}>
