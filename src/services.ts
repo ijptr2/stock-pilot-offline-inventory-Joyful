@@ -1,6 +1,8 @@
 // Export functionality only - Firebase services are imported directly where needed
 import { User, UserRole, StockItem, StockItemUnit, StockItemStatus, StockTransaction, TransactionType, DailyTransaction } from './types';
 import { LOW_STOCK_THRESHOLD } from './constants';
+import { toLocalDateKey } from './utils/date';
+import { logger } from './utils/logger';
 
 // Excel Export functionality
 export const exportService = {
@@ -56,7 +58,7 @@ export const exportService = {
       // Clean up the URL object
       URL.revokeObjectURL(url);
     } catch (error) {
-      console.error('Failed to download file:', error);
+      logger.error('Failed to download file:', error);
       throw new Error('Failed to download file');
     }
   },
@@ -69,7 +71,7 @@ export const exportService = {
       const items = await firebaseStockService.getAllItems();
       
       // Updated headers to include all StockItem fields
-      const headers = ['id', 'name', 'quantity', 'unit', 'packingPerUnit', 'status', 'lastUpdated', 'createdAt', 'salesCount'];
+      const headers = ['id', 'name', 'quantity', 'unit', 'packingPerUnit', 'minStock', 'status', 'archived', 'lastUpdated', 'createdAt', 'salesCount'];
       
       // Format data for export
       const exportData = items.map(item => ({
@@ -78,17 +80,19 @@ export const exportService = {
         quantity: item.quantity,
         unit: item.unit,
         packingPerUnit: item.packingPerUnit,
+        minStock: item.minStock ?? '',
         status: item.status,
+        archived: item.archived ? 'yes' : 'no',
         lastUpdated: new Date(item.lastUpdated).toLocaleString(),
         createdAt: new Date(item.createdAt).toLocaleString(),
         salesCount: item.salesCount
       }));
       
       const csvContent = this.convertToCSV(exportData, headers);
-      const filename = `stock_items_${new Date().toISOString().split('T')[0]}.csv`;
+      const filename = `stock_items_${toLocalDateKey()}.csv`;
       this.downloadFile(filename, csvContent);
     } catch (error) {
-      console.error('Failed to export stock items:', error);
+      logger.error('Failed to export stock items:', error);
       throw error;
     }
   },
@@ -98,13 +102,13 @@ export const exportService = {
     try {
       // Import Firebase service directly when needed
       const { firebaseStockService, firebaseTransactionService } = await import('./services/firebaseService');
-      let transactions = await firebaseTransactionService.getTransactions();
+      let transactions = await firebaseTransactionService.getAllTransactions();
       const items = await firebaseStockService.getAllItems();
       
       // Filter by date range if provided
       if (startDate || endDate) {
         transactions = transactions.filter(transaction => {
-          const transactionDate = transaction.createdAt.split('T')[0];
+          const transactionDate = toLocalDateKey(transaction.createdAt);
           if (startDate && transactionDate < startDate) return false;
           if (endDate && transactionDate > endDate) return false;
           return true;
@@ -131,10 +135,10 @@ export const exportService = {
 
       const csvContent = this.convertToCSV(exportData, headers);
       const dateRange = startDate && endDate ? `_${startDate}_to_${endDate}` : startDate ? `_from_${startDate}` : endDate ? `_to_${endDate}` : '';
-      const filename = `transactions${dateRange}_${new Date().toISOString().split('T')[0]}.csv`;
+      const filename = `transactions${dateRange}_${toLocalDateKey()}.csv`;
       this.downloadFile(filename, csvContent);
     } catch (error) {
-      console.error('Failed to export transactions:', error);
+      logger.error('Failed to export transactions:', error);
       throw error;
     }
   },
@@ -156,10 +160,10 @@ export const exportService = {
       }));
       
       const csvContent = this.convertToCSV(exportData, headers);
-      const filename = `users_${new Date().toISOString().split('T')[0]}.csv`;
+      const filename = `users_${toLocalDateKey()}.csv`;
       this.downloadFile(filename, csvContent);
     } catch (error) {
-      console.error('Failed to export users:', error);
+      logger.error('Failed to export users:', error);
       throw error;
     }
   },
@@ -171,7 +175,7 @@ export const exportService = {
       const { firebaseAuthService, firebaseStockService, firebaseTransactionService } = await import('./services/firebaseService');
       const [items, transactions, users] = await Promise.all([
         firebaseStockService.getAllItems(),
-        firebaseTransactionService.getTransactions(),
+        firebaseTransactionService.getAllTransactions(),
         firebaseAuthService.getAllUsers()
       ]);
 
@@ -184,10 +188,10 @@ export const exportService = {
       };
 
       const jsonContent = JSON.stringify(backup, null, 2);
-      const filename = `complete_backup_${new Date().toISOString().split('T')[0]}.json`;
+      const filename = `complete_backup_${toLocalDateKey()}.json`;
       this.downloadFile(filename, jsonContent, 'application/json;charset=utf-8;');
     } catch (error) {
-      console.error('Failed to export complete backup:', error);
+      logger.error('Failed to export complete backup:', error);
       throw error;
     }
   },
@@ -236,7 +240,7 @@ export const exportService = {
       const filename = `z_report_${date}.csv`;
       this.downloadFile(filename, csvContent);
     } catch (error) {
-      console.error('Failed to export Z-report:', error);
+      logger.error('Failed to export Z-report:', error);
       throw error;
     }
   }

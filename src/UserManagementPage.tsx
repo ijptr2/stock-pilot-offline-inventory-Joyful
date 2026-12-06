@@ -4,6 +4,7 @@ import { firebaseAuthService } from './services/firebaseService';
 import { Button, Input, Select, Card, Spinner, Modal } from './components';
 import { MIN_PASSWORD_LENGTH } from './constants';
 import { useAuth } from './App';
+import { logger } from './utils/logger';
 
 const UserManagementPage: React.FC = () => {
   const { currentUser, logout } = useAuth();
@@ -48,7 +49,7 @@ const UserManagementPage: React.FC = () => {
       const userList = await firebaseAuthService.getAllUsers();
       setUsers(userList);
     } catch (error) {
-      console.error('Failed to load users:', error);
+      logger.error('Failed to load users:', error);
       setMessage({ type: 'error', text: 'Failed to load users' });
     } finally {
       setIsLoading(false);
@@ -205,7 +206,7 @@ const UserManagementPage: React.FC = () => {
       resetAdminPassword();
       setMessage({ type: 'success', text: 'User created successfully!' });
     } catch (error) {
-      console.error('Failed to create user:', error);
+      logger.error('Failed to create user:', error);
       setMessage({ 
         type: 'error', 
         text: error instanceof Error ? error.message : 'Failed to create user' 
@@ -263,7 +264,7 @@ const UserManagementPage: React.FC = () => {
       resetAdminPassword();
       setMessage({ type: 'success', text: 'User updated successfully!' });
     } catch (error) {
-      console.error('Failed to update user:', error);
+      logger.error('Failed to update user:', error);
       setMessage({ 
         type: 'error', 
         text: error instanceof Error ? error.message : 'Failed to update user' 
@@ -321,7 +322,7 @@ const UserManagementPage: React.FC = () => {
         }, 2000); // Give them 2 seconds to see the success message
       }
     } catch (error) {
-      console.error('Failed to delete user:', error);
+      logger.error('Failed to delete user:', error);
       setMessage({ 
         type: 'error', 
         text: error instanceof Error ? error.message : 'Failed to delete user' 
@@ -673,7 +674,7 @@ const UserManagementPage: React.FC = () => {
                   </p>
                   {currentUser?.id === deletingUser?.id && (
                     <p className="mt-2 font-medium">
-                      ⚠️ Warning: You are about to delete your own account. You will be logged out immediately.
+                      Warning: you are about to delete your own account. You will be logged out immediately.
                     </p>
                   )}
                 </div>

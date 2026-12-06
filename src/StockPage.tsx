@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { StockItem, StockItemUnit, StockTransaction, TransactionType } from './types';
 import { firebaseStockService, firebaseTransactionService, firebaseAuthService } from './services/firebaseService';
+import { itemsStore } from './services/itemsStore';
+import type { Consumption } from './services/stockService';
+import { LOW_STOCK_THRESHOLD } from './constants';
 import { 
   Button, 
   Input, 
@@ -19,13 +22,57 @@ import {
   TrashIcon
 } from './components';
 import { useAuth } from './App';
+import { toLocalDateTimeInput } from './utils/date';
 import { UserRole } from './types';
+import { logger } from './utils/logger';
 
-type SortField = 'name' | 'quantity' | 'unit' | 'lastUpdated' | 'timeInStock' | 'status';
+type SortField = 'name' | 'quantity' | 'unit' | 'lastUpdated' | 'daysLeft' | 'status';
+
+type ConsumptionSummary = Consumption;
+
+type UnitHierarchy = Array<{ name: string; size: number }>;
+
+const unitSize = (h: UnitHierarchy | undefined, name: 'carton' | 'box'): number =>
+  h?.find(u => u.name === name)?.size || 0;
+
+// Whether an item can be counted in cartons/boxes
+const hasPackSizes = (item: StockItem | null | undefined): boolean =>
+  !!item && (unitSize(item.unitHierarchy, 'carton') > 0 || unitSize(item.unitHierarchy, 'box') > 0);
+
+// cartons/boxes/pieces -> total pieces
+const toPieces = (cartons: number, boxes: number, pieces: number, h: UnitHierarchy | undefined): number =>
+  (cartons || 0) * unitSize(h, 'carton') + (boxes || 0) * unitSize(h, 'box') + (pieces || 0);
+
+// total pieces -> "2 cartons, 1 box, 3 pcs" (zero parts omitted)
+const formatQuantity = (item: StockItem): string => {
+  const total = item.quantity || 0;
+  if (!hasPackSizes(item)) return String(total);
+  const cartonSize = unitSize(item.unitHierarchy, 'carton');
+  const boxSize = unitSize(item.unitHierarchy, 'box');
+  let rest = total;
+  const cartons = cartonSize ? Math.floor(rest / cartonSize) : 0;
+  rest = cartonSize ? rest % cartonSize : rest;
+  const boxes = boxSize ? Math.floor(rest / boxSize) : 0;
+  rest = boxSize ? rest % boxSize : rest;
+  const parts = [
+    cartons ? `${cartons} carton${cartons === 1 ? '' : 's'}` : '',
+    boxes ? `${boxes} box${boxes === 1 ? '' : 'es'}` : '',
+    rest || (!cartons && !boxes) ? `${rest} pcs` : ''
+  ].filter(Boolean);
+  return `${parts.join(', ')} (${total})`;
+};
+
+const formatDaysLeft = (daysLeft: number | null | undefined): { text: string; className: string } => {
+  if (daysLeft === null || daysLeft === undefined) return { text: 'No recent use', className: 'text-secondary-400' };
+  const days = Math.floor(daysLeft);
+  const text = days < 1 ? '< 1 day' : days > 365 ? '1 year+' : `${days} day${days === 1 ? '' : 's'}`;
+  const className = days <= 7 ? 'text-red-600 font-medium' : days <= 14 ? 'text-yellow-600 font-medium' : 'text-green-600';
+  return { text, className };
+};
 type SortDirection = 'asc' | 'desc';
 
 // Memoized sorting function to avoid recreating on every render
-const sortItems = (items: StockItem[], sortField: SortField, sortDirection: SortDirection): StockItem[] => {
+const sortItems = (items: StockItem[], sortField: SortField, sortDirection: SortDirection, daysLeftById: Record<string, number | null | undefined> = {}): StockItem[] => {
   return [...items].sort((a, b) => {
     let aValue: any = a[sortField];
     let bValue: any = b[sortField];
@@ -36,24 +83,10 @@ const sortItems = (items: StockItem[], sortField: SortField, sortDirection: Sort
       bValue = new Date(bValue).getTime();
     }
 
-    // Handle time in stock sorting
-    if (sortField === 'timeInStock') {
-      const aCreated = new Date(a.createdAt || a.lastUpdated);
-      const bCreated = new Date(b.createdAt || b.lastUpdated);
-      const now = new Date();
-      
-      // Handle invalid dates
-      if (isNaN(aCreated.getTime())) {
-        aValue = 0;
-      } else {
-        aValue = Math.ceil(Math.abs(now.getTime() - aCreated.getTime()) / (1000 * 60 * 60 * 24));
-      }
-      
-      if (isNaN(bCreated.getTime())) {
-        bValue = 0;
-      } else {
-        bValue = Math.ceil(Math.abs(now.getTime() - bCreated.getTime()) / (1000 * 60 * 60 * 24));
-      }
+    // Days of stock left (items with no recent usage sort last)
+    if (sortField === 'daysLeft') {
+      aValue = daysLeftById[a.id] ?? Number.POSITIVE_INFINITY;
+      bValue = daysLeftById[b.id] ?? Number.POSITIVE_INFINITY;
     }
 
     // Handle status sorting
@@ -98,6 +131,7 @@ const StockPage: React.FC = () => {
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [showArchived, setShowArchived] = useState(false);
   
   // Role-based access control
   const canAddItems = [UserRole.ADMIN, UserRole.USER].includes(currentUser?.role || UserRole.VIEWER);
@@ -122,7 +156,8 @@ const StockPage: React.FC = () => {
     name: '',
     quantity: '',
     unit: '',
-    packingPerUnit: ''
+    packingPerUnit: '',
+    minStock: ''
   });
   
   const [stockFormData, setStockFormData] = useState({
@@ -133,6 +168,8 @@ const StockPage: React.FC = () => {
   
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [stockFormErrors, setStockFormErrors] = useState<Record<string, string>>({});
+  // Carton/box/piece entry for stock in/out on items that have pack sizes
+  const [stockUnitEntry, setStockUnitEntry] = useState({ cartons: '', boxes: '', pieces: '' });
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const debouncedSearchTerm = useDebounce(searchTerm, 300);
@@ -144,8 +181,8 @@ const StockPage: React.FC = () => {
     piece: '1'
   });
 
-  const [isDeleting, setIsDeleting] = useState(false);
-  const [itemToDelete, setItemToDelete] = useState<StockItem | null>(null);
+  const [isArchiving, setIsArchiving] = useState(false);
+  const [itemToArchive, setItemToArchive] = useState<StockItem | null>(null);
 
   // Transaction editing states
   const [showEditTransactionModal, setShowEditTransactionModal] = useState(false);
@@ -173,88 +210,32 @@ const StockPage: React.FC = () => {
   const [isUpdatingQuantity, setIsUpdatingQuantity] = useState(false);
 
   // Consumption data for all items
-  const [itemsConsumptionData, setItemsConsumptionData] = useState<Record<string, {
-    originalTotalQuantity: number;
-    totalConsumed: number;
-    remaining: number;
-    consumptionPercentage: number;
-  }>>({});
+  // Consumption, usage rate and days left come from each item's running stats (no transaction reads)
+  const itemsConsumptionData = useMemo<Record<string, ConsumptionSummary>>(() => {
+    const now = new Date();
+    return Object.fromEntries(items.map(item => [item.id, firebaseStockService.consumptionOf(item, now)]));
+  }, [items]);
 
   // Memoized filtered and sorted items - this is the key optimization!
   const filteredItems = useMemo(() => {
-    const filtered = filterItems(items, debouncedSearchTerm, statusFilter);
-    return sortItems(filtered, sortField, sortDirection);
-  }, [items, debouncedSearchTerm, sortField, sortDirection, statusFilter]);
+    const visible = items.filter(item => !!item.archived === showArchived);
+    const filtered = filterItems(visible, debouncedSearchTerm, statusFilter);
+    const daysLeftById: Record<string, number | null | undefined> = {};
+    Object.keys(itemsConsumptionData).forEach(id => { daysLeftById[id] = itemsConsumptionData[id].daysLeft; });
+    return sortItems(filtered, sortField, sortDirection, daysLeftById);
+  }, [items, debouncedSearchTerm, sortField, sortDirection, statusFilter, showArchived, itemsConsumptionData]);
 
-  // Load stock items
-  const loadItems = useCallback(async () => {
-    try {
-      setIsLoading(true);
-      const stockItems = await firebaseStockService.getAllItems();
-      setItems(stockItems);
-      
-      // Load consumption data for all items
-      await loadConsumptionData(stockItems);
-    } catch (error) {
-      console.error('Failed to load stock items:', error);
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
-
-  // Load consumption data for all items (optimized to use cached data)
-  const loadConsumptionData = useCallback(async (stockItems: StockItem[]) => {
-    try {
-      const consumptionData: Record<string, {
-        originalTotalQuantity: number;
-        totalConsumed: number;
-        remaining: number;
-        consumptionPercentage: number;
-      }> = {};
-
-      // Get all transactions from cache (single call)
-      const allTransactions = await firebaseTransactionService.getTransactions();
-      
-      // Group transactions by item ID for faster lookup
-      const transactionsByItem: Record<string, StockTransaction[]> = {};
-      allTransactions.forEach(transaction => {
-        if (!transactionsByItem[transaction.stockItemId]) {
-          transactionsByItem[transaction.stockItemId] = [];
-        }
-        transactionsByItem[transaction.stockItemId].push(transaction);
-      });
-
-      // Calculate consumption data for each item using cached data
-      stockItems.forEach(item => {
-        try {
-          const itemTransactions = transactionsByItem[item.id] || [];
-          const consumption = firebaseStockService.calculateConsumptionFromData(item, itemTransactions);
-          consumptionData[item.id] = {
-            originalTotalQuantity: consumption.originalTotalQuantity,
-            totalConsumed: consumption.totalConsumed,
-            remaining: consumption.remaining,
-            consumptionPercentage: consumption.consumptionPercentage
-          };
-        } catch (error) {
-          console.error(`Failed to calculate consumption data for item ${item.id}:`, error);
-          consumptionData[item.id] = {
-            originalTotalQuantity: item.quantity,
-            totalConsumed: 0,
-            remaining: item.quantity,
-            consumptionPercentage: 0
-          };
-        }
-      });
-
-      setItemsConsumptionData(consumptionData);
-    } catch (error) {
-      console.error('Failed to load consumption data:', error);
-    }
-  }, []);
-
+  // Live stock items: one shared Firestore listener, updated whenever anyone changes stock
   useEffect(() => {
-    loadItems();
-  }, [loadItems]);
+    setIsLoading(true);
+    const unsubscribe = itemsStore.subscribe(stockItems => {
+      React.startTransition(() => setItems(stockItems));
+      setIsLoading(false);
+    });
+    // Stop the spinner even if the first snapshot fails (e.g. quota reached)
+    itemsStore.getAll().catch(() => setIsLoading(false));
+    return unsubscribe;
+  }, []);
 
   // Handle sorting - memoized to prevent unnecessary re-renders
   const handleSort = useCallback((field: SortField) => {
@@ -289,6 +270,7 @@ const StockPage: React.FC = () => {
       reason: '',
       date: ''
     });
+    setStockUnitEntry({ cartons: '', boxes: '', pieces: '' });
     setStockFormErrors({});
   }, []);
 
@@ -314,24 +296,13 @@ const StockPage: React.FC = () => {
         )
       );
 
-      // Refresh consumption data for the updated item
-      const itemTransactions = await firebaseTransactionService.getTransactions(selectedItem.id);
-      const consumption = firebaseStockService.calculateConsumptionFromData(updatedItem, itemTransactions);
-      setItemsConsumptionData(prev => ({
-        ...prev,
-        [selectedItem.id]: {
-          originalTotalQuantity: consumption.originalTotalQuantity,
-          totalConsumed: consumption.totalConsumed,
-          remaining: consumption.remaining,
-          consumptionPercentage: consumption.consumptionPercentage
-        }
-      }));
 
       resetStockForm();
       setShowStockInModal(false);
       setSelectedItem(null);
     } catch (error) {
-      console.error('Failed to stock in:', error);
+      logger.error('Failed to stock in:', error);
+      setStockFormErrors({ quantity: error instanceof Error ? error.message : 'Failed to stock in' });
     } finally {
       setIsSubmitting(false);
     }
@@ -341,6 +312,12 @@ const StockPage: React.FC = () => {
   const handleStockOut = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
     if (!validateStockForm() || !selectedItem || !currentUser) return;
+
+    const requested = parseFloat(stockFormData.quantity);
+    if (requested > selectedItem.quantity) {
+      setStockFormErrors({ quantity: `Only ${selectedItem.quantity} available in stock` });
+      return;
+    }
 
     try {
       setIsSubmitting(true);
@@ -359,24 +336,13 @@ const StockPage: React.FC = () => {
         )
       );
 
-      // Refresh consumption data
-      const itemTransactions = await firebaseTransactionService.getTransactions(selectedItem.id);
-      const consumption = firebaseStockService.calculateConsumptionFromData(updatedItem, itemTransactions);
-      setItemsConsumptionData(prev => ({
-        ...prev,
-        [selectedItem.id]: {
-          originalTotalQuantity: consumption.originalTotalQuantity,
-          totalConsumed: consumption.totalConsumed,
-          remaining: consumption.remaining,
-          consumptionPercentage: consumption.consumptionPercentage
-        }
-      }));
 
       resetStockForm();
       setShowStockOutModal(false);
       setSelectedItem(null);
     } catch (error) {
-      console.error('Failed to stock out:', error);
+      logger.error('Failed to stock out:', error);
+      setStockFormErrors({ quantity: error instanceof Error ? error.message : 'Failed to stock out' });
     } finally {
       setIsSubmitting(false);
     }
@@ -392,14 +358,14 @@ const StockPage: React.FC = () => {
       });
       setUserMap(userMap);
     } catch (error) {
-      console.error('Failed to fetch user map:', error);
+      logger.error('Failed to fetch user map:', error);
     }
   }, []);
 
   // View transactions handler - memoized
   const handleViewTransactions = useCallback(async (item: StockItem) => {
     try {
-      const itemTransactions = await firebaseTransactionService.getTransactions(item.id);
+      const itemTransactions = await firebaseTransactionService.getItemTransactions(item.id);
       setTransactions(itemTransactions);
       setSelectedItem(item);
       setShowTransactionModal(true);
@@ -409,7 +375,7 @@ const StockPage: React.FC = () => {
         await fetchUserMap();
       }
     } catch (error) {
-      console.error('Failed to load transactions:', error);
+      logger.error('Failed to load transactions:', error);
     }
   }, [userMap, fetchUserMap]);
 
@@ -419,7 +385,8 @@ const StockPage: React.FC = () => {
       name: '',
       quantity: '',
       unit: '',
-      packingPerUnit: ''
+      packingPerUnit: '',
+      minStock: ''
     });
     setFormErrors({});
     setUnitHierarchyForm({
@@ -448,6 +415,10 @@ const StockPage: React.FC = () => {
     if (!formData.packingPerUnit || parseFloat(formData.packingPerUnit) <= 0) {
       errors.packingPerUnit = 'Packing per unit must be greater than 0';
     }
+
+    if (formData.minStock !== '' && (isNaN(Number(formData.minStock)) || Number(formData.minStock) < 0)) {
+      errors.minStock = 'Minimum stock must be 0 or more';
+    }
     
     setFormErrors(errors);
     return Object.keys(errors).length === 0;
@@ -474,7 +445,8 @@ const StockPage: React.FC = () => {
           quantity: Number(formData.quantity),
           unit: formData.unit as StockItemUnit,
           packingPerUnit: Number(formData.packingPerUnit),
-          unitHierarchy
+          unitHierarchy,
+          minStock: formData.minStock === '' ? null : Number(formData.minStock)
         }, currentUser?.id);
         
         // Update local state
@@ -484,18 +456,6 @@ const StockPage: React.FC = () => {
         
 
 
-        // Refresh consumption data for the updated item
-        const itemTransactions = await firebaseTransactionService.getTransactions(editingItem.id);
-        const consumption = firebaseStockService.calculateConsumptionFromData(updatedItem, itemTransactions);
-        setItemsConsumptionData(prev => ({
-          ...prev,
-          [editingItem.id]: {
-            originalTotalQuantity: consumption.originalTotalQuantity,
-            totalConsumed: consumption.totalConsumed,
-            remaining: consumption.remaining,
-            consumptionPercentage: consumption.consumptionPercentage
-          }
-        }));
         
         setShowEditModal(false);
       } else {
@@ -505,7 +465,8 @@ const StockPage: React.FC = () => {
           quantity: Number(formData.quantity),
           unit: formData.unit as StockItemUnit,
           packingPerUnit: Number(formData.packingPerUnit),
-          unitHierarchy
+          unitHierarchy,
+          ...(formData.minStock === '' ? {} : { minStock: Number(formData.minStock) })
         });
         
         // Update local state
@@ -513,23 +474,14 @@ const StockPage: React.FC = () => {
         
 
 
-        // Initialize consumption data for the new item (no transactions yet)
-        setItemsConsumptionData(prev => ({
-          ...prev,
-          [newItem.id]: {
-            originalTotalQuantity: newItem.quantity,
-            totalConsumed: 0,
-            remaining: newItem.quantity,
-            consumptionPercentage: 0
-          }
-        }));
         
         setShowAddModal(false);
       }
       resetForm();
       setUnitHierarchyForm({ carton: '', box: '', piece: '1' });
     } catch (error) {
-      console.error('Failed to save item:', error);
+      logger.error('Failed to save item:', error);
+      setFormErrors({ name: error instanceof Error ? error.message : 'Failed to save item' });
     } finally {
       setIsSubmitting(false);
     }
@@ -550,55 +502,28 @@ const StockPage: React.FC = () => {
           ].filter(Boolean)
         : undefined;
 
-      // Update item details but keep the current quantity unchanged
+      // Update item details and persist the initial quantity. The current quantity is not touched.
       const updatedItem = await firebaseStockService.updateItem(selectedItem.id, {
         name: formData.name.trim(),
-        // Keep the current quantity, only update other fields
-        quantity: selectedItem.quantity,
         unit: formData.unit as StockItemUnit,
         packingPerUnit: Number(formData.packingPerUnit),
-        unitHierarchy
-      }, currentUser?.id);
+        unitHierarchy,
+        initialQuantity: Number(formData.quantity),
+        minStock: formData.minStock === '' ? null : Number(formData.minStock)
+      });
       
       // Update local state
       setItems(prev => prev.map(item => 
         item.id === selectedItem.id ? updatedItem : item
       ));
       
-      // Get current transactions to calculate new consumption data
-      const itemTransactions = await firebaseTransactionService.getTransactions(selectedItem.id);
-      
-      // Calculate new consumption data with the new initial quantity
-      const newInitialQuantity = Number(formData.quantity);
-      const stockInTransactions = itemTransactions.filter(t => t.type === TransactionType.STOCK_IN);
-      const stockOutTransactions = itemTransactions.filter(t => t.type === TransactionType.STOCK_OUT);
-      
-      // Calculate total consumed from stock-out transactions
-      const totalConsumed = stockOutTransactions.reduce((sum, t) => sum + t.quantity, 0);
-      
-      // Calculate new original total quantity (new initial + all stock-ins)
-      const totalStockIn = stockInTransactions.reduce((sum, t) => sum + t.quantity, 0);
-      const newOriginalTotalQuantity = newInitialQuantity + totalStockIn;
-      
-      // Calculate new consumption percentage
-      const newConsumptionPercentage = newOriginalTotalQuantity > 0 ? ((totalConsumed / newOriginalTotalQuantity) * 100) : 0;
-      
-      // Update consumption data with the new initial quantity
-      setItemsConsumptionData(prev => ({
-        ...prev,
-        [selectedItem.id]: {
-          originalTotalQuantity: newOriginalTotalQuantity,
-          totalConsumed: totalConsumed,
-          remaining: selectedItem.quantity,
-          consumptionPercentage: newConsumptionPercentage
-        }
-      }));
       
       setShowCombinedEditModal(false);
       resetForm();
       setUnitHierarchyForm({ carton: '', box: '', piece: '1' });
     } catch (error) {
-      console.error('Failed to update initial quantity:', error);
+      logger.error('Failed to update item:', error);
+      setFormErrors({ name: error instanceof Error ? error.message : 'Failed to update item' });
     } finally {
       setIsSubmitting(false);
     }
@@ -610,13 +535,16 @@ const StockPage: React.FC = () => {
     
     // Get the initial quantity from consumption data, fallback to current quantity if not available
     const consumption = itemsConsumptionData[item.id];
-    const initialQuantity = consumption?.originalTotalQuantity || item.quantity;
+    // Use the initial quantity (before stock-ins), not originalTotalQuantity (initial + stock-ins):
+    // the save handler adds stock-ins on top, so prefilling the total inflated it on every save.
+    const initialQuantity = consumption?.initialQuantity ?? item.initialQuantity ?? item.quantity;
     
     setFormData({
       name: item.name,
       quantity: initialQuantity.toString(),
       unit: item.unit,
-      packingPerUnit: item.packingPerUnit.toString()
+      packingPerUnit: item.packingPerUnit.toString(),
+      minStock: item.minStock !== undefined ? item.minStock.toString() : ''
     });
     setUnitHierarchyForm({
       carton: item.unitHierarchy?.find(u => u.name === 'carton')?.size?.toString() || '',
@@ -670,88 +598,22 @@ const StockPage: React.FC = () => {
   };
 
   // Function to calculate time in stock
-  const getTimeInStock = (createdAt: string, lastUpdated: string): { days: number; text: string } => {
-    try {
-      const created = new Date(createdAt);
-      const updated = new Date(lastUpdated);
-      const now = new Date();
-      
-      // Handle invalid dates
-      if (isNaN(created.getTime()) || isNaN(updated.getTime())) {
-        return { days: 0, text: 'Unknown' };
-      }
-      
-      const days = Math.ceil(Math.abs(now.getTime() - created.getTime()) / (1000 * 60 * 60 * 24));
-      
-      if (days === 0) {
-        return { days: 0, text: 'Today' };
-      } else if (days === 1) {
-        return { days: 1, text: '1 day' };
-      } else if (days < 7) {
-        return { days, text: `${days} days` };
-      } else if (days < 30) {
-        const weeks = Math.floor(days / 7);
-        return { days, text: `${weeks} week${weeks > 1 ? 's' : ''}` };
-      } else if (days < 365) {
-        const months = Math.floor(days / 30);
-        return { days, text: `${months} month${months > 1 ? 's' : ''}` };
-      } else {
-        const years = Math.floor(days / 365);
-        return { days, text: `${years} year${years > 1 ? 's' : ''}` };
-      }
-    } catch (error) {
-      console.error('Error in getTimeInStock:', error);
-      return { days: 0, text: 'Unknown' };
-    }
-  };
-
-  // Function to get color for time in stock
-  const getTimeInStockColor = (days: number, allItems: StockItem[]): string => {
-    try {
-      if (!allItems || !Array.isArray(allItems) || allItems.length === 0) {
-        return 'text-secondary-500';
-      }
-      
-      const sortedDays = allItems
-        .map(item => {
-          try {
-            const created = new Date(item.createdAt || item.lastUpdated);
-            const now = new Date();
-            return isNaN(created.getTime()) ? 0 : Math.ceil(Math.abs(now.getTime() - created.getTime()) / (1000 * 60 * 60 * 24));
-          } catch {
-            return 0;
-          }
-        })
-        .sort((a, b) => a - b);
-      
-      const percentile25 = sortedDays[Math.floor(sortedDays.length * 0.25)];
-      const percentile75 = sortedDays[Math.floor(sortedDays.length * 0.75)];
-      
-      if (days <= percentile25) return 'text-green-600';
-      if (days >= percentile75) return 'text-red-600';
-      return 'text-yellow-600';
-    } catch (error) {
-      console.error('Error in getTimeInStockColor:', error);
-      return 'text-secondary-500';
-    }
-  };
-
-  // Function to get status counts
   const getStatusCounts = () => {
     try {
       if (!items || !Array.isArray(items)) {
         return { ALL: 0, IN_STOCK: 0, LOW_STOCK: 0, OUT_OF_STOCK: 0 };
       }
+      const items_ = items.filter(item => !!item.archived === showArchived);
       
       const counts = {
-        ALL: items.length,
-        IN_STOCK: items.filter(item => item.status === 'IN_STOCK').length,
-        LOW_STOCK: items.filter(item => item.status === 'LOW_STOCK').length,
-        OUT_OF_STOCK: items.filter(item => item.status === 'OUT_OF_STOCK').length
+        ALL: items_.length,
+        IN_STOCK: items_.filter(item => item.status === 'IN_STOCK').length,
+        LOW_STOCK: items_.filter(item => item.status === 'LOW_STOCK').length,
+        OUT_OF_STOCK: items_.filter(item => item.status === 'OUT_OF_STOCK').length
       };
       return counts;
     } catch (error) {
-      console.error('Error in getStatusCounts:', error);
+      logger.error('Error in getStatusCounts:', error);
       return { ALL: 0, IN_STOCK: 0, LOW_STOCK: 0, OUT_OF_STOCK: 0 };
     }
   };
@@ -761,56 +623,19 @@ const StockPage: React.FC = () => {
     label: unit
   }));
 
-  // Conversion helpers
-  function toPieces(cartons: number, boxes: number, pieces: number, unitHierarchy: Array<{ name: string; size: number }>) {
+  // Archive hides an item but keeps its transaction history, so reports stay correct.
+  const confirmArchiveToggle = async () => {
+    if (!itemToArchive) return;
+    setIsArchiving(true);
     try {
-      if (!unitHierarchy || !Array.isArray(unitHierarchy)) {
-        return (cartons || 0) + (boxes || 0) + (pieces || 0);
-      }
-      
-      const cartonSize = unitHierarchy.find(u => u.name === 'carton')?.size || 0;
-      const boxSize = unitHierarchy.find(u => u.name === 'box')?.size || 0;
-      return ((cartons || 0) * cartonSize) + ((boxes || 0) * boxSize) + (pieces || 0);
+      const updated = await firebaseStockService.setArchived(itemToArchive.id, !itemToArchive.archived);
+      setItems(prev => prev.map(i => (i.id === updated.id ? updated : i)));
+      setItemToArchive(null);
     } catch (error) {
-      console.error('Error in toPieces function:', error);
-      return (cartons || 0) + (boxes || 0) + (pieces || 0);
-    }
-  }
-  function fromPieces(total: number, unitHierarchy: Array<{ name: string; size: number }>) {
-    try {
-      if (!unitHierarchy || !Array.isArray(unitHierarchy)) {
-        return { cartons: 0, boxes: 0, pieces: total || 0 };
-      }
-      
-      const cartonSize = unitHierarchy.find(u => u.name === 'carton')?.size || 0;
-      const boxSize = unitHierarchy.find(u => u.name === 'box')?.size || 0;
-      let pieces = total || 0;
-      const cartons = cartonSize ? Math.floor(pieces / cartonSize) : 0;
-      pieces = cartonSize ? pieces % cartonSize : pieces;
-      const boxes = boxSize ? Math.floor(pieces / boxSize) : 0;
-      pieces = boxSize ? pieces % boxSize : pieces;
-      return { cartons, boxes, pieces };
-    } catch (error) {
-      console.error('Error in fromPieces function:', error);
-      return { cartons: 0, boxes: 0, pieces: total || 0 };
-    }
-  }
-
-  const handleDeleteItem = async (item: StockItem) => {
-    setItemToDelete(item);
-  };
-
-  const confirmDeleteItem = async () => {
-    if (!itemToDelete) return;
-    setIsDeleting(true);
-    try {
-      await firebaseStockService.deleteItem(itemToDelete.id);
-      setItems(prev => prev.filter(i => i.id !== itemToDelete.id));
-      setItemToDelete(null);
-    } catch (error) {
-      console.error('Failed to delete item:', error);
+      logger.error('Failed to archive/restore item:', error);
+      alert(error instanceof Error ? error.message : 'Failed to update item');
     } finally {
-      setIsDeleting(false);
+      setIsArchiving(false);
     }
   };
 
@@ -820,7 +645,7 @@ const StockPage: React.FC = () => {
     setTransactionFormData({
       quantity: transaction.quantity.toString(),
       reason: transaction.reason || '',
-      date: new Date(transaction.createdAt).toISOString().slice(0, 16) // Format for datetime-local input
+      date: toLocalDateTimeInput(transaction.createdAt) // Local time for datetime-local input
     });
     setTransactionFormErrors({});
     setShowEditTransactionModal(true);
@@ -856,40 +681,35 @@ const StockPage: React.FC = () => {
 
   const handleUpdateTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!validateTransactionForm() || !editingTransaction || !currentUser) return;
+    if (!validateTransactionForm() || !editingTransaction || !currentUser || !selectedItem) return;
 
     setIsSubmitting(true);
     try {
-      const operationDate = transactionFormData.date ? new Date(transactionFormData.date) : new Date();
-      
-      // Update the transaction
-      await firebaseTransactionService.updateTransaction(
+      // Only change the date if one was entered; never silently reset it to "now"
+      const updatedItem = await firebaseTransactionService.updateTransaction(
         editingTransaction.id,
         {
           quantity: Number(transactionFormData.quantity),
           reason: transactionFormData.reason.trim(),
-          createdAt: operationDate
+          ...(transactionFormData.date ? { createdAt: new Date(transactionFormData.date) } : {})
         },
         currentUser.id
       );
 
-      // Refresh consumption data for the item using cached data
-      const itemTransactions = await firebaseTransactionService.getTransactions(selectedItem.id);
-      const consumption = firebaseStockService.calculateConsumptionFromData(selectedItem, itemTransactions);
-      setItemsConsumptionData(prev => ({
-        ...prev,
-        [selectedItem.id]: {
-          originalTotalQuantity: consumption.originalTotalQuantity,
-          totalConsumed: consumption.totalConsumed,
-          remaining: consumption.remaining,
-          consumptionPercentage: consumption.consumptionPercentage
-        }
-      }));
+      const item = updatedItem ?? selectedItem;
+      if (updatedItem) {
+        setItems(prevItems => prevItems.map(i => (i.id === updatedItem.id ? updatedItem : i)));
+        setSelectedItem(updatedItem);
+      }
+
+      // Refresh the open transaction list
+      setTransactions(await firebaseTransactionService.getItemTransactions(item.id));
 
       setShowEditTransactionModal(false);
       resetTransactionForm();
     } catch (error) {
-      console.error('Failed to update transaction:', error);
+      logger.error('Failed to update transaction:', error);
+      setTransactionFormErrors({ quantity: error instanceof Error ? error.message : 'Failed to update transaction' });
     } finally {
       setIsSubmitting(false);
     }
@@ -918,44 +738,22 @@ const StockPage: React.FC = () => {
     
     setIsDeletingTransaction(true);
     try {
-      // Delete the transaction
-      const { stockItemId, type, quantity } = await firebaseTransactionService.deleteTransaction(
-        transactionToDelete.id,
-        currentUser.id
-      );
-
-      // Reverse the effect on stock quantity
-      const updatedItem = await firebaseStockService.reverseTransactionEffect(
-        stockItemId,
-        type,
-        quantity,
-        currentUser.id
-      );
+      // Delete the transaction and reverse its stock effect in one atomic operation
+      const { updatedItem: reversedItem } = await firebaseStockService.deleteTransactionAndReverse(transactionToDelete.id);
+      const updatedItem = reversedItem ?? selectedItem;
 
       // Update local state
-      setItems(prevItems => 
-        prevItems.map(item => 
-          item.id === updatedItem.id ? updatedItem : item
-        )
-      );
-
-
+      if (reversedItem) {
+        setItems(prevItems => 
+          prevItems.map(item => 
+            item.id === reversedItem.id ? reversedItem : item
+          )
+        );
+      }
 
       // Refresh transactions
-      const itemTransactions = await firebaseTransactionService.getTransactions(selectedItem.id);
+      const itemTransactions = await firebaseTransactionService.getItemTransactions(selectedItem.id);
       setTransactions(itemTransactions);
-
-      // Refresh consumption data
-      const consumption = firebaseStockService.calculateConsumptionFromData(updatedItem, itemTransactions);
-      setItemsConsumptionData(prev => ({
-        ...prev,
-        [updatedItem.id]: {
-          originalTotalQuantity: consumption.originalTotalQuantity,
-          totalConsumed: consumption.totalConsumed,
-          remaining: consumption.remaining,
-          consumptionPercentage: consumption.consumptionPercentage
-        }
-      }));
 
       // Close both modals
       setShowDeleteTransactionModal(false);
@@ -963,7 +761,7 @@ const StockPage: React.FC = () => {
       resetTransactionForm();
       setTransactionToDelete(null);
     } catch (error) {
-      console.error('Failed to delete transaction:', error);
+      logger.error('Failed to delete transaction:', error);
     } finally {
       setIsDeletingTransaction(false);
     }
@@ -1008,26 +806,12 @@ const StockPage: React.FC = () => {
     setIsUpdatingQuantity(true);
     try {
       const newQuantity = Number(quantityEditData.quantity);
-      const oldQuantity = selectedItem.quantity;
-      const quantityDifference = newQuantity - oldQuantity;
 
-      // Update the item quantity directly
+      // Update the quantity; updateItem records exactly one ADJUSTMENT transaction (with the
+      // user's reason) atomically. Previously a second adjustment was recorded here too.
       const updatedItem = await firebaseStockService.updateItem(selectedItem.id, {
         quantity: newQuantity
-      }, currentUser.id);
-
-      // Record an adjustment transaction if there's a difference
-      if (quantityDifference !== 0) {
-        await firebaseStockService.recordTransaction({
-          stockItemId: selectedItem.id,
-          type: TransactionType.ADJUSTMENT,
-          quantity: Math.abs(quantityDifference),
-          previousQuantity: oldQuantity,
-          newQuantity: newQuantity,
-          reason: quantityEditData.reason.trim(),
-          createdBy: currentUser.id
-        });
-      }
+      }, currentUser.id, quantityEditData.reason.trim());
 
       // Update local state
       setItems(prevItems => 
@@ -1038,29 +822,67 @@ const StockPage: React.FC = () => {
 
 
 
-      // Refresh consumption data for the updated item
-      const itemTransactions = await firebaseTransactionService.getTransactions(selectedItem.id);
-      const consumption = firebaseStockService.calculateConsumptionFromData(updatedItem, itemTransactions);
-      setItemsConsumptionData(prev => ({
-        ...prev,
-        [selectedItem.id]: {
-          originalTotalQuantity: consumption.originalTotalQuantity,
-          totalConsumed: consumption.totalConsumed,
-          remaining: consumption.remaining,
-          consumptionPercentage: consumption.consumptionPercentage
-        }
-      }));
 
       setShowCombinedEditModal(false);
       resetQuantityEditForm();
     } catch (error) {
-      console.error('Failed to update quantity:', error);
+      logger.error('Failed to update quantity:', error);
     } finally {
       setIsUpdatingQuantity(false);
     }
   };
 
 
+
+  // Quantity input for stock in/out. Items with carton/box sizes get three fields that are
+  // converted to pieces; everything else gets a single number.
+  const updateUnitEntry = (field: 'cartons' | 'boxes' | 'pieces', value: string) => {
+    const next = { ...stockUnitEntry, [field]: value };
+    setStockUnitEntry(next);
+    const total = toPieces(Number(next.cartons) || 0, Number(next.boxes) || 0, Number(next.pieces) || 0, selectedItem?.unitHierarchy);
+    setStockFormData(prev => ({ ...prev, quantity: total > 0 ? String(total) : '' }));
+  };
+
+  const renderQuantityEntry = (label: string) => {
+    if (!hasPackSizes(selectedItem)) {
+      return (
+        <Input
+          label={label}
+          type="number"
+          value={stockFormData.quantity}
+          onChange={(value) => setStockFormData(prev => ({ ...prev, quantity: value }))}
+          placeholder="Enter quantity"
+          error={stockFormErrors.quantity}
+          required
+        />
+      );
+    }
+    const cartonSize = unitSize(selectedItem?.unitHierarchy, 'carton');
+    const boxSize = unitSize(selectedItem?.unitHierarchy, 'box');
+    return (
+      <div>
+        <div className="block text-sm font-medium text-secondary-700 mb-1">
+          {label} <span className="text-red-500">*</span>
+        </div>
+        <div className="flex gap-2">
+          {cartonSize > 0 && (
+            <Input label={`Cartons (×${cartonSize})`} type="number" value={stockUnitEntry.cartons}
+              onChange={(v) => updateUnitEntry('cartons', v)} placeholder="0" />
+          )}
+          {boxSize > 0 && (
+            <Input label={`Boxes (×${boxSize})`} type="number" value={stockUnitEntry.boxes}
+              onChange={(v) => updateUnitEntry('boxes', v)} placeholder="0" />
+          )}
+          <Input label="Pieces" type="number" value={stockUnitEntry.pieces}
+            onChange={(v) => updateUnitEntry('pieces', v)} placeholder="0" />
+        </div>
+        <p className="mt-1 text-sm text-secondary-600">
+          Total: <span className="font-medium">{stockFormData.quantity || 0} pieces</span>
+        </p>
+        {stockFormErrors.quantity && <p className="mt-1 text-sm text-red-600">{stockFormErrors.quantity}</p>}
+      </div>
+    );
+  };
 
   if (isLoading) {
     return (
@@ -1146,6 +968,14 @@ const StockPage: React.FC = () => {
             >
               Out of Stock ({getStatusCounts().OUT_OF_STOCK})
             </button>
+            <label className="ml-auto flex items-center gap-2 text-sm text-secondary-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showArchived}
+                onChange={(e) => setShowArchived(e.target.checked)}
+              />
+              Show archived items
+            </label>
           </div>
         </div>
       </Card>
@@ -1155,7 +985,7 @@ const StockPage: React.FC = () => {
         <div className="overflow-x-auto">
           {filteredItems.length === 0 && !isLoading ? (
             <div className="text-center py-8 text-secondary-500">
-              No stock items found.
+              {showArchived ? 'No archived items.' : 'No stock items found.'}
             </div>
           ) : (
             <table className="min-w-full divide-y divide-secondary-200">
@@ -1221,11 +1051,12 @@ const StockPage: React.FC = () => {
                   </th>
                   <th 
                     className="px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider cursor-pointer hover:bg-secondary-100"
-                    onClick={() => handleSort('timeInStock')}
+                    onClick={() => handleSort('daysLeft')}
+                    title="How long current stock lasts at the average daily usage of the last 30 days"
                   >
                     <div className="flex items-center space-x-1">
-                      <span>Time in Stock</span>
-                      {sortField === 'timeInStock' && (
+                      <span>Days Left</span>
+                      {sortField === 'daysLeft' && (
                         sortDirection === 'asc' ? <SortAscIcon /> : <SortDescIcon />
                       )}
                     </div>
@@ -1247,15 +1078,7 @@ const StockPage: React.FC = () => {
                       {item.name}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-secondary-900">
-                      {item.unitHierarchy ? (() => { 
-                        try {
-                          const {cartons, boxes, pieces} = fromPieces(item.quantity || 0, item.unitHierarchy); 
-                          return `${cartons} cartons, ${boxes} boxes, ${pieces} pieces`; 
-                        } catch (error) {
-                          console.error('Error converting quantity:', error);
-                          return item.quantity || 0;
-                        }
-                      })() : (item.quantity || 0)}
+                      {formatQuantity(item)}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-secondary-900">
                       {item.unit}
@@ -1272,9 +1095,20 @@ const StockPage: React.FC = () => {
                       {new Date(item.lastUpdated).toLocaleDateString()}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm">
-                      <span className={getTimeInStockColor(getTimeInStock(item.createdAt || item.lastUpdated, item.lastUpdated).days, items)}>
-                        {getTimeInStock(item.createdAt || item.lastUpdated, item.lastUpdated).text}
-                      </span>
+                      {(() => {
+                        const consumption = itemsConsumptionData[item.id];
+                        const { text, className } = formatDaysLeft(consumption?.daysLeft);
+                        return (
+                          <div className="flex flex-col">
+                            <span className={className}>{text}</span>
+                            {consumption && consumption.avgDailyUse > 0 && (
+                              <span className="text-xs text-secondary-500">
+                                ~{consumption.avgDailyUse.toFixed(1)}/day · min {item.minStock ?? LOW_STOCK_THRESHOLD}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm">
                       {(() => {
@@ -1297,7 +1131,7 @@ const StockPage: React.FC = () => {
                     {(canEditItems || canStockIn || canStockOut || canViewTransactions) && (
                       <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
                         <div className="flex items-center space-x-1 sm:space-x-2">
-                          {canEditItems && (
+                          {canEditItems && !item.archived && (
                             <button
                               onClick={() => handleEdit(item)}
                               className="p-2 sm:p-1.5 text-primary-600 hover:text-primary-900 hover:bg-primary-50 rounded-md transition-colors duration-200 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] flex items-center justify-center"
@@ -1306,7 +1140,7 @@ const StockPage: React.FC = () => {
                               <EditIcon />
                             </button>
                           )}
-                          {canStockIn && (
+                          {canStockIn && !item.archived && (
                             <button
                               onClick={() => {
                                 setSelectedItem(item);
@@ -1318,7 +1152,7 @@ const StockPage: React.FC = () => {
                               <ArrowUpIcon />
                             </button>
                           )}
-                          {canStockOut && (
+                          {canStockOut && !item.archived && (
                             <button
                               onClick={() => {
                                 setSelectedItem(item);
@@ -1347,11 +1181,15 @@ const StockPage: React.FC = () => {
 
                           {canEditItems && (
                             <button
-                              onClick={() => handleDeleteItem(item)}
-                              className="p-2 sm:p-1.5 text-red-600 hover:text-red-900 hover:bg-red-50 rounded-md transition-colors duration-200 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] flex items-center justify-center"
-                              title="Delete Item"
+                              onClick={() => setItemToArchive(item)}
+                              className={`p-2 sm:p-1.5 rounded-md transition-colors duration-200 min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] flex items-center justify-center ${
+                                item.archived
+                                  ? 'text-green-600 hover:text-green-900 hover:bg-green-50'
+                                  : 'text-red-600 hover:text-red-900 hover:bg-red-50'
+                              }`}
+                              title={item.archived ? 'Restore Item' : 'Archive Item'}
                             >
-                              <TrashIcon />
+                              {item.archived ? <ArrowUpIcon /> : <TrashIcon />}
                             </button>
                           )}
                         </div>
@@ -1409,6 +1247,15 @@ const StockPage: React.FC = () => {
               placeholder="Enter packing per unit"
               error={formErrors.packingPerUnit}
               required
+            />
+
+            <Input
+              label="Minimum Stock (reorder level)"
+              type="number"
+              value={formData.minStock}
+              onChange={(value) => setFormData(prev => ({ ...prev, minStock: value }))}
+              placeholder={`Default: ${LOW_STOCK_THRESHOLD}`}
+              error={formErrors.minStock}
             />
 
             <div className="flex space-x-2">
@@ -1536,6 +1383,15 @@ const StockPage: React.FC = () => {
                   required
                 />
 
+                <Input
+                  label="Minimum Stock (reorder level)"
+                  type="number"
+                  value={formData.minStock}
+                  onChange={(value) => setFormData(prev => ({ ...prev, minStock: value }))}
+                  placeholder={`Default: ${LOW_STOCK_THRESHOLD}`}
+                  error={formErrors.minStock}
+                />
+
                 <div className="flex space-x-2">
                   <Input
                     label="Carton Size (pieces)"
@@ -1628,23 +1484,30 @@ const StockPage: React.FC = () => {
         </Modal>
       )}
 
-      {/* Delete Confirmation Modal */}
+      {/* Archive / Restore Confirmation Modal */}
       <Modal
-        isOpen={!!itemToDelete}
-        onClose={() => setItemToDelete(null)}
-        title="Delete Item"
+        isOpen={!!itemToArchive}
+        onClose={() => setItemToArchive(null)}
+        title={itemToArchive?.archived ? 'Restore Item' : 'Archive Item'}
       >
         <div className="space-y-4">
           <div className="text-sm text-secondary-700">
-            Are you sure you want to delete <span className="font-bold">{itemToDelete?.name}</span>?
-            This action cannot be undone.
+            {itemToArchive?.archived ? (
+              <>Restore <span className="font-bold">{itemToArchive?.name}</span> to the active stock list?</>
+            ) : (
+              <>
+                Archive <span className="font-bold">{itemToArchive?.name}</span>? It will be hidden from the stock list,
+                dashboard and reorder list. Its transaction history is kept, and you can restore it any time
+                from <span className="font-medium">Show archived items</span>.
+              </>
+            )}
           </div>
           <div className="flex justify-end space-x-3">
-            <Button variant="secondary" onClick={() => setItemToDelete(null)} disabled={isDeleting}>
+            <Button variant="secondary" onClick={() => setItemToArchive(null)} disabled={isArchiving}>
               Cancel
             </Button>
-            <Button variant="danger" onClick={confirmDeleteItem} isLoading={isDeleting}>
-              Delete
+            <Button variant={itemToArchive?.archived ? 'primary' : 'danger'} onClick={confirmArchiveToggle} isLoading={isArchiving}>
+              {itemToArchive?.archived ? 'Restore' : 'Archive'}
             </Button>
           </div>
         </div>
@@ -1669,6 +1532,7 @@ const StockPage: React.FC = () => {
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">Date & Time</th>
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">Type</th>
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">Quantity</th>
+                      <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider whitespace-nowrap">Stock before → after</th>
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">Reason</th>
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">User</th>
                       {canEditItems && (
@@ -1699,20 +1563,39 @@ const StockPage: React.FC = () => {
                           </span>
                         </td>
                         <td className="px-3 sm:px-6 py-4 text-secondary-900 text-sm">
-                          <div className="flex items-center">
-                            <span className={`font-medium ${transaction.type === TransactionType.STOCK_OUT ? 'text-red-600' : 'text-green-600'}`}>
-                              {transaction.type === TransactionType.STOCK_OUT ? '-' : '+'}{transaction.quantity}
-                            </span>
-                            {transaction.type === TransactionType.ADJUSTMENT && (
-                              <span className="text-xs text-secondary-500 ml-2">
-                                ({transaction.previousQuantity} → {transaction.newQuantity})
+                          {(() => {
+                            // Adjustments can go either way: take the sign from before/after
+                            const decrease = transaction.type === TransactionType.STOCK_OUT ||
+                              (transaction.type === TransactionType.ADJUSTMENT && transaction.newQuantity < transaction.previousQuantity);
+                            return (
+                              <span className={`font-medium tabular-nums ${decrease ? 'text-red-600' : 'text-green-600'}`}>
+                                {decrease ? '−' : '+'}{transaction.quantity}
                               </span>
-                            )}
-                          </div>
+                            );
+                          })()}
+                        </td>
+                        <td className="px-3 sm:px-6 py-4 text-sm whitespace-nowrap tabular-nums">
+                          {typeof transaction.previousQuantity === 'number' && typeof transaction.newQuantity === 'number' ? (
+                            <span className="text-secondary-700">
+                              {transaction.previousQuantity} <span className="text-secondary-400">→</span>{' '}
+                              <span className="font-medium text-secondary-900">{transaction.newQuantity}</span>
+                            </span>
+                          ) : (
+                            <span className="text-secondary-400">—</span>
+                          )}
                         </td>
                         <td className="px-3 sm:px-6 py-4 text-secondary-900 text-sm">
                           <div className="max-w-xs">
                             {transaction.reason || '-'}
+                            {transaction.containerId && (
+                              <a
+                                href={`#/containers/${transaction.containerId}`}
+                                className="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-primary-50 text-primary-700 hover:bg-primary-100"
+                                title="Open the import container this stock came from"
+                              >
+                                {transaction.containerRef || 'Container'}
+                              </a>
+                            )}
                           </div>
                         </td>
                         <td className="px-3 sm:px-6 py-4 text-secondary-900 font-medium whitespace-nowrap text-sm">
@@ -1918,15 +1801,7 @@ const StockPage: React.FC = () => {
           title={`Stock In - ${selectedItem?.name}`}
         >
           <form onSubmit={handleStockIn} className="space-y-4">
-            <Input
-              label="Quantity to Add"
-              type="number"
-              value={stockFormData.quantity}
-              onChange={(value) => setStockFormData(prev => ({ ...prev, quantity: value }))}
-              placeholder="Enter quantity to add"
-              error={stockFormErrors.quantity}
-              required
-            />
+            {renderQuantityEntry('Quantity to Add')}
 
             <Input
               label="Reason"
@@ -1967,18 +1842,10 @@ const StockPage: React.FC = () => {
         >
           <form onSubmit={handleStockOut} className="space-y-4">
             <div className="text-sm text-secondary-600 mb-2">
-              Current Stock: {selectedItem?.quantity} {selectedItem?.unit}
+              Current Stock: {selectedItem ? formatQuantity(selectedItem) : ''} {selectedItem?.unit}
             </div>
             
-            <Input
-              label="Quantity to Remove"
-              type="number"
-              value={stockFormData.quantity}
-              onChange={(value) => setStockFormData(prev => ({ ...prev, quantity: value }))}
-              placeholder="Enter quantity to remove"
-              error={stockFormErrors.quantity}
-              required
-            />
+            {renderQuantityEntry('Quantity to Remove')}
 
             <Input
               label="Reason"

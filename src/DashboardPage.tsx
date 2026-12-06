@@ -1,22 +1,31 @@
 import React, { useState, useEffect } from 'react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
-import { StockItem, InventoryOverview, StockTrendData, DailyTransaction, StockTransaction, TransactionType } from './types';
+import { StockItem, InventoryOverview, DailyTransaction, StockTransaction, TransactionType } from './types';
 import { firebaseStockService, firebaseTransactionService } from './services/firebaseService';
+import { itemsStore } from './services/itemsStore';
+import { hasStats } from './utils/stockStats';
 import { exportService } from './services';
+import { useAuth } from './App';
+import type { ReorderSuggestion } from './services/stockService';
+import { toLocalDateKey, toLocalDateTimeInput } from './utils/date';
 import { Card, Spinner, ExclamationTriangleIcon, ArrowTrendingUpIcon, DownloadIcon, CalendarIcon, Input, Button, Modal } from './components';
 import { addDays, subDays, startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear } from 'date-fns';
+import { logger } from './utils/logger';
 
 const DashboardPage: React.FC = () => {
+  const { currentUser } = useAuth();
   const [overview, setOverview] = useState<InventoryOverview | null>(null);
-  const [lowStockItems, setLowStockItems] = useState<StockItem[]>([]);
+  const [reorderList, setReorderList] = useState<ReorderSuggestion[]>([]);
   const [fastestSellingItems, setFastestSellingItems] = useState<StockItem[]>([]);
-  const [stockTrendData, setStockTrendData] = useState<StockTrendData[]>([]);
   const [dailyTransactions, setDailyTransactions] = useState<DailyTransaction[]>([]);
   const [recentTransactions, setRecentTransactions] = useState<StockTransaction[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [items, setItems] = useState<StockItem[]>([]);
+  const [rebuildStatus, setRebuildStatus] = useState<string | null>(null);
+  const [isRebuilding, setIsRebuilding] = useState(false);
 
   // Z-Report states
-  const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
+  const [selectedDate, setSelectedDate] = useState(toLocalDateKey());
   const [zReportData, setZReportData] = useState<any>(null);
   const [isLoadingZReport, setIsLoadingZReport] = useState(false);
 
@@ -41,36 +50,60 @@ const DashboardPage: React.FC = () => {
   const [customFastestSellingStart, setCustomFastestSellingStart] = useState('');
   const [customFastestSellingEnd, setCustomFastestSellingEnd] = useState('');
 
-  const loadDashboardData = async () => {
-    try {
-      setIsLoading(true);
-      const dateRange = getFastestSellingDateRange();
-      const [
-        overviewData,
-        lowStockData,
-        fastestSellingData,
-        stockTrendData,
-        dailyTransactionsData,
-        recentTransactionsData
-      ] = await Promise.all([
-        firebaseStockService.getInventoryOverview(),
-        firebaseStockService.getRecentLowStockItems(30),
-        firebaseStockService.getFastestSellingItems(10, dateRange?.start, dateRange?.end),
-        firebaseStockService.getStockTrendData(10),
-        firebaseTransactionService.getDailyTransactions(30),
-        firebaseTransactionService.getTransactions()
-      ]);
+  const handleExportReorderList = () => {
+    const rows = reorderList.map(r => ({
+      item: r.item.name,
+      unit: r.item.unit,
+      inStock: r.item.quantity,
+      minStock: r.minStock,
+      avgDailyUse: r.avgDailyUse.toFixed(2),
+      daysLeft: r.daysLeft === null ? '' : Math.floor(r.daysLeft),
+      status: r.reason.replace(/_/g, ' ').toLowerCase(),
+      orderQuantity: r.suggestedQuantity
+    }));
+    const headers = ['item', 'unit', 'inStock', 'minStock', 'avgDailyUse', 'daysLeft', 'status', 'orderQuantity'];
+    exportService.downloadFile(`reorder_list_${toLocalDateKey()}.csv`, exportService.convertToCSV(rows, headers));
+  };
 
-      setOverview(overviewData as InventoryOverview);
-      setLowStockItems(lowStockData as StockItem[]);
-      setFastestSellingItems(fastestSellingData as StockItem[]);
-      setStockTrendData(stockTrendData as StockTrendData[]);
-      setDailyTransactions(dailyTransactionsData as DailyTransaction[]);
-      setRecentTransactions(recentTransactionsData.slice(0, 10) as StockTransaction[]); // Get last 10 transactions
-    } catch (error) {
-      console.error('Failed to load dashboard data:', error);
-    } finally {
+  // Live items drive the overview, reorder list and charts: computed from each item's
+  // running stats, so opening the dashboard costs no transaction reads (free plan).
+  useEffect(() => {
+    const unsubscribe = itemsStore.subscribe(liveItems => {
+      setItems(liveItems);
+      setOverview(firebaseStockService.getInventoryOverview(liveItems));
+      setReorderList(firebaseStockService.buildReorderList(liveItems));
+      setDailyTransactions(firebaseStockService.getDailyTotals(liveItems.filter(i => !i.archived), 30));
       setIsLoading(false);
+    });
+    itemsStore.getAll().catch(() => setIsLoading(false));
+    return unsubscribe;
+  }, []);
+
+  const loadRecentTransactions = async () => {
+    setRecentTransactions(await firebaseTransactionService.getRecentTransactions(10));
+  };
+
+  useEffect(() => {
+    loadRecentTransactions();
+  }, []);
+
+  // Items created before the free-plan upgrade have no running stats yet
+  const itemsMissingStats = items.filter(item => !item.archived && !hasStats(item)).length;
+
+  const handleRebuildStats = async () => {
+    if (!window.confirm(
+      'Build statistics for all items from the full transaction history?\n\n' +
+      'This reads every transaction once (about one read per transaction from the free daily quota). ' +
+      'It only needs to be done once.'
+    )) return;
+    setIsRebuilding(true);
+    try {
+      const result = await firebaseStockService.rebuildAllStats(setRebuildStatus);
+      setRebuildStatus(`Done: statistics built for ${result.items} items from ${result.transactions} transactions.`);
+    } catch (error) {
+      setRebuildStatus(`Failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+    } finally {
+      setIsRebuilding(false);
     }
   };
 
@@ -80,7 +113,7 @@ const DashboardPage: React.FC = () => {
       const reportData = await firebaseTransactionService.getDailyZReport(selectedDate);
       setZReportData(reportData);
     } catch (error) {
-      console.error('Failed to load Z-report:', error);
+      logger.error('Failed to load Z-report:', error);
     } finally {
       setIsLoadingZReport(false);
     }
@@ -90,7 +123,7 @@ const DashboardPage: React.FC = () => {
     try {
       await exportService.exportCompleteBackup();
     } catch (error) {
-      console.error('Failed to export complete backup:', error);
+      logger.error('Failed to export complete backup:', error);
       alert('Failed to export complete backup. Please try again.');
     }
   };
@@ -99,7 +132,7 @@ const DashboardPage: React.FC = () => {
     try {
       await exportService.exportStockItems();
     } catch (error) {
-      console.error('Failed to export stock items:', error);
+      logger.error('Failed to export stock items:', error);
       alert('Failed to export stock items. Please try again.');
     }
   };
@@ -108,7 +141,7 @@ const DashboardPage: React.FC = () => {
     try {
       await exportService.exportTransactions();
     } catch (error) {
-      console.error('Failed to export transactions:', error);
+      logger.error('Failed to export transactions:', error);
       alert('Failed to export transactions. Please try again.');
     }
   };
@@ -121,7 +154,7 @@ const DashboardPage: React.FC = () => {
         alert('No Z-Report data available to export');
       }
     } catch (error) {
-      console.error('Failed to export Z-report:', error);
+      logger.error('Failed to export Z-report:', error);
       alert('Failed to export Z-report. Please try again.');
     }
   };
@@ -148,11 +181,21 @@ const DashboardPage: React.FC = () => {
     }
   };
 
-  // Reload fastest selling items when filter changes
+  // Fastest selling: periods within the last ~40 days come from item stats (0 reads);
+  // older/custom ranges query only that period's transactions.
   useEffect(() => {
-    loadDashboardData();
-    // eslint-disable-next-line
-  }, [fastestSellingPeriod, customFastestSellingStart, customFastestSellingEnd]);
+    const range = getFastestSellingDateRange();
+    if (!range || items.length === 0) {
+      setFastestSellingItems([]);
+      return;
+    }
+    let cancelled = false;
+    firebaseStockService.getFastestSellingItems(items, 10, range.start, range.end)
+      .then(result => { if (!cancelled) setFastestSellingItems(result); })
+      .catch(error => logger.error('Failed to load fastest selling items:', error));
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, fastestSellingPeriod, customFastestSellingStart, customFastestSellingEnd]);
 
   useEffect(() => {
     loadZReport();
@@ -182,7 +225,7 @@ const DashboardPage: React.FC = () => {
     setTransactionFormData({
       quantity: transaction.quantity.toString(),
       reason: transaction.reason || '',
-      date: new Date(transaction.createdAt).toISOString().slice(0, 16) // Format for datetime-local input
+      date: toLocalDateTimeInput(transaction.createdAt) // Local time for datetime-local input
     });
     setTransactionFormErrors({});
     setShowEditTransactionModal(true);
@@ -222,26 +265,26 @@ const DashboardPage: React.FC = () => {
 
     setIsSubmitting(true);
     try {
-      const operationDate = transactionFormData.date ? new Date(transactionFormData.date) : new Date();
-      
-      // Update the transaction
+      // Update the transaction (also corrects the item's stock if the quantity changed).
+      // Only change the date if one was entered; never silently reset it to "now".
       await firebaseTransactionService.updateTransaction(
         editingTransaction.id,
         {
           quantity: Number(transactionFormData.quantity),
           reason: transactionFormData.reason.trim(),
-          createdAt: operationDate
+          ...(transactionFormData.date ? { createdAt: new Date(transactionFormData.date) } : {})
         },
-        'dashboard-user' // Since we don't have currentUser in Dashboard, use a placeholder
+        currentUser?.id ?? 'unknown'
       );
 
       // Refresh Z-report data
-      await loadZReport();
+      await Promise.all([loadZReport(), loadRecentTransactions()]);
 
       setShowEditTransactionModal(false);
       resetTransactionForm();
     } catch (error) {
-      console.error('Failed to update transaction:', error);
+      logger.error('Failed to update transaction:', error);
+      setTransactionFormErrors({ quantity: error instanceof Error ? error.message : 'Failed to update transaction' });
     } finally {
       setIsSubmitting(false);
     }
@@ -278,6 +321,24 @@ const DashboardPage: React.FC = () => {
       </div>
 
       {/* Overview Cards */}
+      {(itemsMissingStats > 0 || rebuildStatus) && (
+        <div className="rounded-lg border border-yellow-300 bg-yellow-50 p-4 text-sm text-yellow-900">
+          {itemsMissingStats > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <p>
+                <span className="font-semibold">{itemsMissingStats} item{itemsMissingStats === 1 ? '' : 's'} need statistics built.</span>{' '}
+                Consumption, days left, charts and the reorder list for these items are incomplete until you build them.
+                This is a one-time step that reads the transaction history once.
+              </p>
+              <Button onClick={handleRebuildStats} isLoading={isRebuilding} className="shrink-0">
+                Build statistics
+              </Button>
+            </div>
+          )}
+          {rebuildStatus && <p className="mt-2">{rebuildStatus}</p>}
+        </div>
+      )}
+
       {overview && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
           <Card>
@@ -465,39 +526,60 @@ const DashboardPage: React.FC = () => {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Low Stock Warning */}
-        <Card title="Recent Low Stock Warnings">
+        <Card title="Reorder List">
           <div className="space-y-3">
-            {lowStockItems.length === 0 ? (
-              <p className="text-secondary-500 text-center py-4">No low stock items</p>
+            {reorderList.length === 0 ? (
+              <p className="text-secondary-500 text-center py-4">Nothing to reorder right now</p>
             ) : (
               <>
-                {(showAllLowStock ? lowStockItems : lowStockItems.slice(0, 8)).map((item) => (
-                  <div key={item.id} className="flex items-center justify-between p-3 bg-red-50 rounded-lg border-l-4 border-red-400">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs text-secondary-500">
+                    Out of stock, at/below minimum, or running out within 14 days. Suggested quantity covers 30 days of usage.
+                  </p>
+                  <button
+                    className="ml-3 shrink-0 text-primary-600 hover:underline text-sm font-medium"
+                    onClick={handleExportReorderList}
+                  >
+                    Download CSV
+                  </button>
+                </div>
+                {(showAllLowStock ? reorderList : reorderList.slice(0, 8)).map(({ item, minStock, avgDailyUse, daysLeft, suggestedQuantity, reason }) => (
+                  <div
+                    key={item.id}
+                    className={`flex items-center justify-between p-3 rounded-lg border-l-4 ${
+                      reason === 'RUNNING_OUT' ? 'bg-yellow-50 border-yellow-400' : 'bg-red-50 border-red-400'
+                    }`}
+                  >
                     <div className="flex items-center">
                       <ExclamationTriangleIcon />
                       <div className="ml-3">
-                        <p className="text-sm font-medium text-red-800">{item.name}</p>
-                        <p className="text-sm text-red-600">
-                          {item.quantity} {item.unit} remaining
+                        <p className="text-sm font-medium text-secondary-900">{item.name}</p>
+                        <p className="text-xs text-secondary-600">
+                          {item.quantity} {item.unit} left · min {minStock}
+                          {avgDailyUse > 0 && <> · ~{avgDailyUse.toFixed(1)}/day</>}
+                          {daysLeft !== null && <> · {daysLeft < 1 ? '< 1' : Math.floor(daysLeft)} days left</>}
                         </p>
                       </div>
                     </div>
-                    <span className={`px-2 py-1 text-xs font-medium rounded-full ${
-                      item.status === 'OUT_OF_STOCK' 
-                        ? 'bg-red-100 text-red-800'
-                        : 'bg-yellow-100 text-yellow-800'
-                    }`}>
-                      {item.status === 'OUT_OF_STOCK' ? 'Out of Stock' : 'Low Stock'}
-                    </span>
+                    <div className="text-right">
+                      <span className={`px-2 py-1 text-xs font-medium rounded-full ${
+                        reason === 'OUT_OF_STOCK' ? 'bg-red-100 text-red-800'
+                          : reason === 'BELOW_MINIMUM' ? 'bg-orange-100 text-orange-800'
+                          : 'bg-yellow-100 text-yellow-800'
+                      }`}>
+                        {reason === 'OUT_OF_STOCK' ? 'Out of stock' : reason === 'BELOW_MINIMUM' ? 'Below minimum' : 'Running out'}
+                      </span>
+                      <p className="mt-1 text-sm font-semibold text-secondary-900">Order {suggestedQuantity}</p>
+                    </div>
                   </div>
                 ))}
-                {lowStockItems.length > 8 && (
+                {reorderList.length > 8 && (
                   <div className="text-center pt-2">
                     <button
                       className="text-primary-600 hover:underline text-sm font-medium"
                       onClick={() => setShowAllLowStock(v => !v)}
                     >
-                      {showAllLowStock ? 'Show Less' : `Show ${lowStockItems.length - 8} More`}
+                      {showAllLowStock ? 'Show Less' : `Show ${reorderList.length - 8} More`}
                     </button>
                   </div>
                 )}

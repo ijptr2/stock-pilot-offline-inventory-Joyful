@@ -1,19 +1,15 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react-swc";
 import path from "path";
-import { componentTagger } from "lovable-tagger";
 
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => ({
-  base: './', // ✅ CRITICAL for Electron - use relative paths
+  base: '/',
   server: {
     host: "::",
     port: 8080,
   },
-  plugins: [
-    react(),
-    mode === "development" && componentTagger(),
-  ].filter(Boolean),
+  plugins: [react()],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
@@ -44,17 +40,11 @@ export default defineConfig(({ mode }) => ({
           'ui-vendor': [
             'recharts',
             'date-fns'
-          ],
-          
-          // Development dependencies (only in dev builds)
-          ...(mode === 'development' && {
-            'dev-vendor': ['lovable-tagger']
-          })
+          ]
         },
         
         // Optimize chunk naming
         chunkFileNames: (chunkInfo) => {
-          const facadeModuleId = chunkInfo.facadeModuleId ? chunkInfo.facadeModuleId.split('/').pop() : 'chunk';
           return `js/[name]-[hash].js`;
         },
         

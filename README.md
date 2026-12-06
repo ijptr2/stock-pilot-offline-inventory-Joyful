@@ -1,98 +1,82 @@
-# Welcome to your Lovable project
+# Stock Manager JYF
 
-## Project info
+Web app for tracking stock: items, stock in/out, adjustments, consumption, reorder suggestions and daily Z-reports. Built with React, TypeScript and Vite, with Firebase (Auth, Firestore, Hosting) as the backend.
 
-**URL**: https://lovable.dev/projects/14551a0f-d6ee-4dac-b234-172c9c9dca44
+Live site: https://joyful-stock-manager.web.app/ (Firebase project `joyful-stock-manager`, free Spark plan).
 
-## How can I edit this code?
+## Features
 
-There are several ways of editing your application.
+- **Stock list**: search, filter by status, sort. Quantities are shown in cartons/boxes/pieces when pack sizes are set.
+- **Stock in / out**: recorded as transactions; enter cartons/boxes/pieces or a plain number. Stock-out can't exceed what's available.
+- **Minimum stock per item**: at or below it the item shows as *Low stock* (default 5 when not set).
+- **Days left**: how long current stock lasts at the average daily usage of the last 30 days.
+- **Reorder list** (Dashboard): items out of stock, at or below minimum, or running out within 14 days, with a suggested order quantity covering 30 days. Downloadable as CSV.
+- **Archive**: hides an item while keeping its history, so reports keep its name. Archived items can be restored.
+- **Import containers** (`ADMIN`, `USER`): record a shipment (container number, supplier, expected arrival, notes) with its lines in one document. Paste rows from Excel (tab, `;` or `,` separated, or "Name 3 pcs" lines; header and total rows are skipped), type in a grid with name autocomplete, or copy lines from a previous container. Lines match existing items by normalized name, with typo suggestions; new items get a unit and pack sizes inline. Expected vs received quantities are counted in pieces, boxes or cartons and differences shown as short or extra. **Receive** validates first, then creates new items and adds stock as stock-in transactions linked to the container, in chunks that are safe to re-run. Received containers are read-only and export to CSV.
+- **History** shows stock before → after for every transaction, and links container stock-ins to their container.
+- **Dashboard** (admin): overview, fastest-selling items, daily charts, Z-report, CSV/JSON exports.
+- **Roles**: `ADMIN`, `USER`, `STOCKIN`, `STOCKOUT`, `VIEWER`. Firestore rules read the role from `user_roles/{firebaseUid}`, which the app keeps in sync with `users`.
 
-**Use Lovable**
+The thresholds above are set in [src/constants.ts](src/constants.ts).
 
-Simply visit the [Lovable Project](https://lovable.dev/projects/14551a0f-d6ee-4dac-b234-172c9c9dca44) and start prompting.
+## Keeping Firestore reads low
 
-Changes made via Lovable will be committed automatically to this repo.
+The project is on the free plan (50k reads / 20k writes per day), so:
 
-**Use your preferred IDE**
+- Each item stores running statistics (`totalIn`, `totalOut`, `totalAdjust`, and per-day buckets for about 40 days) that are updated in the same Firestore transaction as every stock movement. The stock list, days left, reorder list and charts come from items only, without reading transaction history.
+- Items come from one shared live listener, and Firestore's persistent local cache is enabled, so a page refresh doesn't re-read everything.
+- Transaction queries are bounded (`limit` or date range).
+- After upgrading existing data, an admin runs **Build statistics** once on the Dashboard. The button only appears while some items have no statistics.
+- When the daily quota runs out, a red banner says so and shows when it resets.
 
-If you want to work locally using your own IDE, you can clone this repo and push changes. Pushed changes will also be reflected in Lovable.
+## Development
 
-The only requirement is having Node.js & npm installed - [install with nvm](https://github.com/nvm-sh/nvm#installing-and-updating)
-
-Follow these steps:
+Requires Node 22 or later.
 
 ```sh
-# Step 1: Clone the repository using the project's Git URL.
-git clone <YOUR_GIT_URL>
-
-# Step 2: Navigate to the project directory.
-cd <YOUR_PROJECT_NAME>
-
-# Step 3: Install the necessary dependencies.
-npm i
-
-# Step 4: Start the development server with auto-reloading and an instant preview.
-npm run dev
+npm ci
+cp .env.example .env   # then fill in the values (see below)
+npm run dev            # http://localhost:8080
+npm test               # lint + typecheck
+npm run build
 ```
 
-**Edit a file directly in GitHub**
+Without a `.env` the app shows an "App is not configured" screen listing the missing variables.
 
-- Navigate to the desired file(s).
-- Click the "Edit" button (pencil icon) at the top right of the file view.
-- Make your changes and commit the changes.
+### Environment variables
 
-**Use GitHub Codespaces**
+| Variable | Purpose |
+|---|---|
+| `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID` | Firebase web app config (Firebase console > Project settings > Your apps) |
+| `VITE_ADMIN_SECRET` | Password required for user-management actions |
 
-- Navigate to the main page of your repository.
-- Click on the "Code" button (green button) near the top right.
-- Select the "Codespaces" tab.
-- Click on "New codespace" to launch a new Codespace environment.
-- Edit files directly within the Codespace and commit and push your changes once you're done.
+Styling is compiled Tailwind ([tailwind.config.ts](tailwind.config.ts), green `primary` and slate `secondary` scales).
 
-## What technologies are used for this project?
+Logging goes through [src/utils/logger.ts](src/utils/logger.ts), which is silent in production builds; ESLint rejects direct `console` calls.
 
-This project is built with:
+## Deployment
 
-- Vite
-- TypeScript
-- React
-- shadcn-ui
-- Tailwind CSS
+GitHub Actions ([.github/workflows/deploy.yml](.github/workflows/deploy.yml)):
 
-## Environment Variables
+- **Pull request**: lint, typecheck, build, then deploy a preview channel (link commented on the PR, expires after 7 days).
+- **Push to `main`**: same checks, deploy to the live site, smoke test, and deploy Firestore indexes when `firestore.indexes.json` changed.
+- **Manual run** (Actions > CI/CD > Run workflow): can also deploy Firestore security rules (off by default, because it overwrites the rules in the Firebase console).
 
-This project requires the following environment variables to be set:
+Firestore security rules live in [firestore.rules](firestore.rules). The `containers` block must be published once (Firebase console or a manual workflow run with rules enabled) before the Containers page can save.
 
-### VITE_ADMIN_SECRET
-This is the system admin password required for user management operations (creating, editing, and deleting users).
+Repository secrets: the seven variables above, plus `FIREBASE_SERVICE_ACCOUNT_JOYFUL_STOCK_MANAGER` (service-account JSON key with the Firebase Hosting Admin, Cloud Datastore Index Admin, Firebase Rules Admin and Service Usage Consumer roles).
 
-**Setup:**
-1. Create a `.env` file in the root directory
-2. Add the following line:
-   ```
-   VITE_ADMIN_SECRET=your_secure_admin_password_here
-   ```
-3. Replace `your_secure_admin_password_here` with a strong, secure password
+## Project structure
 
-**Example:**
 ```
-VITE_ADMIN_SECRET=MySuperSecureAdminPassword123!
+src/
+  App.tsx                 routing (hash routes), auth context, session timeout, quota banner
+  StockPage.tsx           stock list, stock in/out, transactions
+  ContainersPage.tsx      import containers: entry, matching, receiving
+  DashboardPage.tsx       admin dashboard, reorder list, Z-report, exports
+  UserManagementPage.tsx  users and roles
+  components.tsx          shared UI components
+  services/               Firestore access (stock, transactions, containers, auth, live items store)
+  services.ts             CSV/JSON export
+  utils/                  date helpers, stock statistics, container paste parsing, Firebase helpers, logger
 ```
-
-**Security Notes:**
-- Use a strong password with a mix of uppercase, lowercase, numbers, and special characters
-- Keep this password secure and don't share it publicly
-- The `.env` file should not be committed to version control (it's already in .gitignore)
-
-## How can I deploy this project?
-
-Simply open [Lovable](https://lovable.dev/projects/14551a0f-d6ee-4dac-b234-172c9c9dca44) and click on Share -> Publish.
-
-## Can I connect a custom domain to my Lovable project?
-
-Yes, you can!
-
-To connect a domain, navigate to Project > Settings > Domains and click Connect Domain.
-
-Read more here: [Setting up a custom domain](https://docs.lovable.dev/tips-tricks/custom-domain#step-by-step-guide)
