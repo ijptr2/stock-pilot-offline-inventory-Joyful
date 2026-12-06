@@ -1532,6 +1532,7 @@ const StockPage: React.FC = () => {
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">Date & Time</th>
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">Type</th>
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">Quantity</th>
+                      <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider whitespace-nowrap">Stock before → after</th>
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">Reason</th>
                       <th className="px-3 sm:px-6 py-3 text-left text-xs font-medium text-secondary-500 uppercase tracking-wider">User</th>
                       {canEditItems && (
@@ -1562,20 +1563,39 @@ const StockPage: React.FC = () => {
                           </span>
                         </td>
                         <td className="px-3 sm:px-6 py-4 text-secondary-900 text-sm">
-                          <div className="flex items-center">
-                            <span className={`font-medium ${transaction.type === TransactionType.STOCK_OUT ? 'text-red-600' : 'text-green-600'}`}>
-                              {transaction.type === TransactionType.STOCK_OUT ? '-' : '+'}{transaction.quantity}
-                            </span>
-                            {transaction.type === TransactionType.ADJUSTMENT && (
-                              <span className="text-xs text-secondary-500 ml-2">
-                                ({transaction.previousQuantity} → {transaction.newQuantity})
+                          {(() => {
+                            // Adjustments can go either way: take the sign from before/after
+                            const decrease = transaction.type === TransactionType.STOCK_OUT ||
+                              (transaction.type === TransactionType.ADJUSTMENT && transaction.newQuantity < transaction.previousQuantity);
+                            return (
+                              <span className={`font-medium tabular-nums ${decrease ? 'text-red-600' : 'text-green-600'}`}>
+                                {decrease ? '−' : '+'}{transaction.quantity}
                               </span>
-                            )}
-                          </div>
+                            );
+                          })()}
+                        </td>
+                        <td className="px-3 sm:px-6 py-4 text-sm whitespace-nowrap tabular-nums">
+                          {typeof transaction.previousQuantity === 'number' && typeof transaction.newQuantity === 'number' ? (
+                            <span className="text-secondary-700">
+                              {transaction.previousQuantity} <span className="text-secondary-400">→</span>{' '}
+                              <span className="font-medium text-secondary-900">{transaction.newQuantity}</span>
+                            </span>
+                          ) : (
+                            <span className="text-secondary-400">—</span>
+                          )}
                         </td>
                         <td className="px-3 sm:px-6 py-4 text-secondary-900 text-sm">
                           <div className="max-w-xs">
                             {transaction.reason || '-'}
+                            {transaction.containerId && (
+                              <a
+                                href={`#/containers/${transaction.containerId}`}
+                                className="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-primary-50 text-primary-700 hover:bg-primary-100"
+                                title="Open the import container this stock came from"
+                              >
+                                {transaction.containerRef || 'Container'}
+                              </a>
+                            )}
                           </div>
                         </td>
                         <td className="px-3 sm:px-6 py-4 text-secondary-900 font-medium whitespace-nowrap text-sm">
