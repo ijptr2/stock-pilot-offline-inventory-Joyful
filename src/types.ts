@@ -69,6 +69,19 @@ export interface StockItem {
   createdAt: string;
   salesCount: number;
   unitHierarchy?: Array<{ name: string; size: number }>;
+  // Manually set starting quantity for consumption tracking. When absent it is
+  // derived by backtracking from the current quantity through the transactions.
+  initialQuantity?: number;
+  // Per-item reorder level. At or below this the item is LOW_STOCK. Falls back to LOW_STOCK_THRESHOLD.
+  minStock?: number;
+  // Archived items are hidden from stock lists and reports but keep their transaction history.
+  archived?: boolean;
+  // Running statistics maintained on every stock movement (see utils/stockStats.ts)
+  totalIn?: number;
+  totalOut?: number;
+  totalAdjust?: number;
+  daily?: Record<string, { in: number; out: number; inCount: number; outCount: number }>;
+  statsVersion?: number;
 }
 
 // Component Props Types
@@ -84,7 +97,6 @@ export interface ButtonProps {
 }
 
 export interface InputProps {
-  id?: string;
   label?: string;
   value: string;
   onChange: (value: string) => void;
@@ -94,6 +106,8 @@ export interface InputProps {
   addonBefore?: string;
   required?: boolean;
   className?: string;
+  id?: string;
+  disabled?: boolean;
 }
 
 export interface SelectProps {
@@ -104,6 +118,8 @@ export interface SelectProps {
   error?: string;
   required?: boolean;
   className?: string;
+  id?: string;
+  disabled?: boolean;
 }
 
 export interface ModalProps {
@@ -124,6 +140,7 @@ export interface SpinnerProps {
   size?: 'sm' | 'md' | 'lg';
   color?: 'primary' | 'secondary' | 'white';
   inline?: boolean;
+  className?: string;
 }
 
 // Analytics Types
