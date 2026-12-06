@@ -1,6 +1,8 @@
 import { getFirebaseServices } from '../firebase';
-import { Timestamp, getDocs } from 'firebase/firestore';
+import { Timestamp } from 'firebase/firestore';
 import { cache, CACHE_KEYS } from './cache';
+import { StockItem, StockItemStatus } from '../types';
+import { LOW_STOCK_THRESHOLD } from '../constants';
 
 // Collection names
 export const COLLECTIONS = {
@@ -74,33 +76,85 @@ export const timestampToISO = (timestamp: any): string => {
   return timestamp || new Date().toISOString();
 };
 
-// Convert ISO string to Firestore timestamp
-export const isoToTimestamp = (isoString: string): Timestamp => {
-  return Timestamp.fromDate(new Date(isoString));
+// Determine stock status from a quantity
+export const getEffectiveMinStock = (minStock?: number | null): number =>
+  typeof minStock === 'number' && minStock >= 0 ? minStock : LOW_STOCK_THRESHOLD;
+
+export const getStockStatus = (quantity: number, minStock?: number | null): StockItemStatus => {
+  if (quantity <= 0) return StockItemStatus.OUT_OF_STOCK;
+  if (quantity <= getEffectiveMinStock(minStock)) return StockItemStatus.LOW_STOCK;
+  return StockItemStatus.IN_STOCK;
 };
 
-// Cache invalidation helpers
-export const invalidateStockCache = (itemId?: string) => {
-  cache.delete(CACHE_KEYS.STOCK_ITEMS);
-  cache.delete(CACHE_KEYS.LOW_STOCK_ITEMS);
-  cache.delete(CACHE_KEYS.INVENTORY_OVERVIEW);
-  if (itemId) cache.delete(CACHE_KEYS.STOCK_ITEM(itemId));
+// Map a raw Firestore stock_items document to a StockItem
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export const toStockItem = (id: string, data: any): StockItem => ({
+  id,
+  name: data.name,
+  quantity: data.quantity ?? 0,
+  unit: data.unit,
+  packingPerUnit: data.packingPerUnit,
+  status: getStockStatus(data.quantity ?? 0, data.minStock),
+  lastUpdated: timestampToISO(data.lastUpdated),
+  createdAt: timestampToISO(data.createdAt),
+  salesCount: data.salesCount || 0,
+  unitHierarchy: data.unitHierarchy || undefined,
+  initialQuantity: typeof data.initialQuantity === 'number' ? data.initialQuantity : undefined,
+  minStock: typeof data.minStock === 'number' ? data.minStock : undefined,
+  archived: data.archived === true,
+  totalIn: typeof data.totalIn === 'number' ? data.totalIn : undefined,
+  totalOut: typeof data.totalOut === 'number' ? data.totalOut : undefined,
+  totalAdjust: typeof data.totalAdjust === 'number' ? data.totalAdjust : undefined,
+  daily: data.daily && typeof data.daily === 'object' ? data.daily : undefined,
+  statsVersion: typeof data.statsVersion === 'number' ? data.statsVersion : undefined
+});
+
+// ---------- Free-plan quota errors ----------
+// Firestore answers 429 / "resource-exhausted" once the daily free quota is used up.
+// Services call reportFirestoreError so the app can show one clear banner instead of failing silently.
+type QuotaListener = () => void;
+const quotaListeners = new Set<QuotaListener>();
+let quotaExceeded = false;
+
+export const isQuotaError = (error: unknown): boolean =>
+  !!error && typeof error === 'object' && (error as { code?: string }).code === 'resource-exhausted';
+
+export const reportFirestoreError = (error: unknown): void => {
+  if (isQuotaError(error) && !quotaExceeded) {
+    quotaExceeded = true;
+    quotaListeners.forEach(listener => listener());
+  }
 };
 
-export const invalidateTransactionCache = (itemId?: string) => {
-  cache.delete(CACHE_KEYS.TRANSACTIONS);
-  if (itemId) cache.delete(CACHE_KEYS.TRANSACTIONS_BY_ITEM(itemId));
-  cache.delete(CACHE_KEYS.DAILY_TRANSACTIONS(7));
-  cache.delete(CACHE_KEYS.DAILY_TRANSACTIONS(30));
+export const onQuotaExceeded = (listener: QuotaListener): (() => void) => {
+  quotaListeners.add(listener);
+  if (quotaExceeded) listener();
+  return () => quotaListeners.delete(listener);
 };
 
-export const invalidateAllStockCache = (itemId?: string) => {
-  invalidateStockCache(itemId);
-  cache.delete(CACHE_KEYS.FASTEST_SELLING_ITEMS);
+/** The free quota resets at midnight US Pacific time. Returns that moment as a Date. */
+export const nextQuotaReset = (now: Date = new Date()): Date => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles', hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'
+  }).formatToParts(now).reduce<Record<string, number>>((acc, p) => {
+    if (p.type !== 'literal') acc[p.type] = Number(p.value);
+    return acc;
+  }, {});
+  const hour = parts.hour === 24 ? 0 : parts.hour;
+  const msSincePacificMidnight = ((hour * 60 + parts.minute) * 60 + parts.second) * 1000;
+  return new Date(now.getTime() - msSincePacificMidnight + 24 * 60 * 60 * 1000);
 };
 
-// Generic query execution helper
-export const executeQuery = async (q: any) => {
-  const querySnapshot = await getDocs(q);
-  return querySnapshot.docs.map((doc: any) => ({ id: doc.id, ...doc.data() }));
-}; 
+// Normalized form of an item name for duplicate detection ("  Gloves " == "gloves")
+export const normalizeItemName = (name: string): string =>
+  name.trim().replace(/\s+/g, ' ').toLowerCase();
+
+// Cache invalidation: stock items come from a live listener (always fresh), so only the
+// transaction-derived caches (per-item history, Z-reports) need clearing after a write.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+export const invalidateTransactionCache = (_itemId?: string) => {
+  cache.deleteByPrefix('transactions_item_');
+  cache.deleteByPrefix('z_report_');
+};
+

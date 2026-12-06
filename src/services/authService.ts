@@ -25,25 +25,10 @@ import {
 import { User, UserRole } from '../types';
 import { getFirebase, COLLECTIONS, hashPassword, generateSalt, timestampToISO } from '../utils/firebaseUtils';
 import { cache } from '../utils/cache';
+import { itemsStore } from './itemsStore';
+import { logger } from '../utils/logger';
 
 export const authService = {
-  // Initialize auth service (no auto-creation of admin user)
-  async init(): Promise<void> {
-    // Firebase auth service initialized (manual admin setup, no auto-creation)
-  },
-
-  // Check if system needs bootstrap (admin user already exists)
-  async needsBootstrap(): Promise<boolean> {
-    // Admin user already exists, no bootstrap needed
-    return false;
-  },
-
-  // Check if any admin users exist (admin user already exists)
-  async hasAdminUsers(): Promise<boolean> {
-    // Admin user already exists
-    return true;
-  },
-
   // Get username mapping from Firestore
   async getUsernameMapping(username: string): Promise<any> {
     try {
@@ -60,7 +45,9 @@ export const authService = {
       }
       return null;
     } catch (error) {
-      return null;
+      // Don't disguise a failed query (bad config, offline, permissions) as "user not found"
+      logger.error('Error looking up username mapping:', error);
+      throw error;
     }
   },
 
@@ -75,7 +62,7 @@ export const authService = {
         createdAt: serverTimestamp()
       });
     } catch (error) {
-      console.error('Error creating username mapping:', error);
+      logger.error('Error creating username mapping:', error);
       throw error;
     }
   },
@@ -87,9 +74,9 @@ export const authService = {
         role,
         createdAt: serverTimestamp()
       });
-      console.log(`Created user role mapping for ${firebaseUid} with role ${role}`);
+      logger.log(`Created user role mapping for ${firebaseUid} with role ${role}`);
     } catch (error) {
-      console.error('Error creating user role mapping:', error);
+      logger.error('Error creating user role mapping:', error);
       throw error;
     }
   },
@@ -99,18 +86,18 @@ export const authService = {
     try {
       const userRoleDoc = await getDoc(doc(getFirebase().db, 'user_roles', firebaseUid));
       if (!userRoleDoc.exists()) {
-        console.log(`User role mapping not found for ${firebaseUid}, creating with role ${role}`);
+        logger.log(`User role mapping not found for ${firebaseUid}, creating with role ${role}`);
         await this.createUserRoleMapping(firebaseUid, role);
       } else {
-        console.log(`User role mapping already exists for ${firebaseUid}`);
+        logger.log(`User role mapping already exists for ${firebaseUid}`);
       }
     } catch (error) {
-      console.error('Error ensuring user role mapping:', error);
+      logger.error('Error ensuring user role mapping:', error);
       // If there's an error, try to create the mapping anyway
       try {
         await this.createUserRoleMapping(firebaseUid, role);
       } catch (createError) {
-        console.error('Failed to create user role mapping as fallback:', createError);
+        logger.error('Failed to create user role mapping as fallback:', createError);
         throw createError;
       }
     }
@@ -119,14 +106,14 @@ export const authService = {
   // Login with username and password
   async login(username: string, password: string): Promise<User | null> {
     try {
-      console.log('Login attempt for username:', username);
+      logger.log('Login attempt for username:', username);
       
       // Get username mapping
       const mapping = await this.getUsernameMapping(username);
-      console.log('Username mapping found:', mapping);
+      logger.log('Username mapping found:', mapping);
       
       if (!mapping) {
-        console.log('No username mapping found');
+        logger.log('No username mapping found');
         return null;
       }
 
@@ -137,16 +124,16 @@ export const authService = {
       // Get user data from Firestore
       const userDoc = await getDoc(doc(getFirebase().db, COLLECTIONS.USERS, mapping.userId));
       if (!userDoc.exists()) {
-        console.log('User document not found in Firestore');
+        logger.log('User document not found in Firestore');
         return null;
       }
 
       const userData = userDoc.data();
-      console.log('User data from Firestore:', userData);
+      logger.log('User data from Firestore:', userData);
       
       // Ensure user role mapping exists for Firestore rules
       await this.ensureUserRoleMapping(firebaseUser.uid, userData.role);
-      console.log('User role mapping ensured');
+      logger.log('User role mapping ensured');
 
       const user: User = {
         id: userDoc.id,
@@ -157,16 +144,18 @@ export const authService = {
         createdAt: timestampToISO(userData.createdAt)
       };
 
-      console.log('Login successful, returning user:', user);
+      logger.log('Login successful, returning user:', user);
       return user;
     } catch (error) {
-      console.error('Login error:', error);
+      logger.error('Login error:', error);
       return null;
     }
   },
 
   // Logout
   logout(): void {
+    // Stop the live stock listener before signing out (it would fail with permission errors)
+    itemsStore.stop();
     // Clear user-specific cache before logout
     const currentUser = getFirebase().auth.currentUser;
     if (currentUser) {
@@ -199,14 +188,14 @@ export const authService = {
           // Double-check if user is still authenticated before making Firestore calls
           const currentUser = getFirebase().auth.currentUser;
           if (!currentUser || currentUser.uid !== firebaseUser.uid) {
-            console.log('User authentication state changed during getCurrentUser');
+            logger.log('User authentication state changed during getCurrentUser');
             resolve(null);
             return;
           }
 
           // Additional check: ensure user is still signed in
           if (!currentUser.email) {
-            console.log('User has no email, cannot proceed with getCurrentUser');
+            logger.log('User has no email, cannot proceed with getCurrentUser');
             resolve(null);
             return;
           }
@@ -220,7 +209,7 @@ export const authService = {
           const querySnapshot = await getDocs(q);
           
           if (querySnapshot.empty) {
-            console.log('No username mapping found for current user');
+            logger.log('No username mapping found for current user');
             resolve(null);
             return;
           }
@@ -230,7 +219,7 @@ export const authService = {
           // Get user data
           const userDoc = await getDoc(doc(getFirebase().db, COLLECTIONS.USERS, mapping.userId));
           if (!userDoc.exists()) {
-            console.log('User document not found in Firestore');
+            logger.log('User document not found in Firestore');
             resolve(null);
             return;
           }
@@ -251,7 +240,7 @@ export const authService = {
 
           resolve(user);
         } catch (error) {
-          console.error('Error getting current user:', error);
+          logger.error('Error getting current user:', error);
           resolve(null);
         }
       });
@@ -309,10 +298,10 @@ export const authService = {
         createdAt: new Date().toISOString()
       };
 
-      console.log(`Successfully created user ${userData.username} with role ${userData.role}`);
+      logger.log(`Successfully created user ${userData.username} with role ${userData.role}`);
       return user;
     } catch (error) {
-      console.error('Error creating user:', error);
+      logger.error('Error creating user:', error);
       throw error;
     }
   },
@@ -334,7 +323,7 @@ export const authService = {
         };
       });
     } catch (error) {
-      console.error('Error getting all users:', error);
+      logger.error('Error getting all users:', error);
       return [];
     }
   },
@@ -390,7 +379,7 @@ export const authService = {
         createdAt: timestampToISO(userData.createdAt)
       };
     } catch (error) {
-      console.error('Error updating user:', error);  
+      logger.error('Error updating user:', error);  
       throw error;
     }
   },
@@ -411,7 +400,7 @@ export const authService = {
         try {
           await deleteDoc(doc(getFirebase().db, 'user_roles', userData.firebaseUid));
         } catch (error) {
-          console.warn('Could not delete user role mapping:', error);
+          logger.warn('Could not delete user role mapping:', error);
         }
       }
 
@@ -430,7 +419,7 @@ export const authService = {
       // Delete user document
       await deleteDoc(doc(getFirebase().db, COLLECTIONS.USERS, userId));
     } catch (error) {
-      console.error('Error deleting user:', error);
+      logger.error('Error deleting user:', error);
       throw error;
     }
   },
@@ -441,14 +430,14 @@ export const authService = {
       // Check against the admin secret from environment variables
       const adminSecret = import.meta.env.VITE_ADMIN_SECRET;
       if (!adminSecret) {
-        console.error('VITE_ADMIN_SECRET not found in environment variables');
+        logger.error('VITE_ADMIN_SECRET not found in environment variables');
         return false;
       }
 
       // Compare the provided password with the admin secret
       return password === adminSecret;
     } catch (error) {
-      console.error('Error verifying admin password:', error);
+      logger.error('Error verifying admin password:', error);
       return false;
     }
   },
@@ -460,7 +449,7 @@ export const authService = {
       const user = auth.currentUser;
       return user?.email || null;
     } catch (error) {
-      console.error('Error getting current user email:', error);
+      logger.error('Error getting current user email:', error);
       return null;
     }
   }

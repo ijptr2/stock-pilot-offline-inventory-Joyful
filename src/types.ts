@@ -152,12 +152,6 @@ export interface InventoryOverview {
   outOfStockCount: number;
 }
 
-export interface StockTrendData {
-  name: string;
-  quantity: number;
-  status: StockItemStatus;
-}
-
 export interface DailyTransaction {
   date: string;
   stockInCount: number;
