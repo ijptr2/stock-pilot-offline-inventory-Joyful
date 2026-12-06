@@ -1,0 +1,5 @@
+
+{
+  "name": "Stock Management System",
+  "description": "A comprehensive offline-first stock management application built with React and TypeScript. Features include user authentication with role-based access control, real-time stock inventory management with inline quantity adjustments, admin dashboard with analytics and charts, and user management capabilities. All data is stored locally using localStorage for complete offline functionality."
+}
