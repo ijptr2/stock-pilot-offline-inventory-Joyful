@@ -69,7 +69,7 @@ export const ExclamationTriangleIcon = () => <svg className="w-5 h-5" fill="none
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.732-.833-2.5 0L4.268 16.5c-.77.833.192 2.5 1.732 2.5z" />
   </svg>;
 
-export const ArrowTrendingUpIcon = () => <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+export const ArrowTrendingUpIcon = ({ className = 'w-5 h-5' }: { className?: string }) => <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.25 18L9 11.25l4.306 4.307a11.95 11.95 0 015.814-5.519l2.74-1.22m0 0l-5.94-2.28m5.94 2.28l-2.28 5.941" />
   </svg>;
 
@@ -112,7 +112,8 @@ export const TrashIcon = () => (
 export const Spinner: React.FC<SpinnerProps> = ({
   size = 'md',
   color = 'primary',
-  inline = false
+  inline = false,
+  className = ''
 }) => {
   const sizeClasses = {
     sm: 'w-4 h-4',
@@ -124,7 +125,7 @@ export const Spinner: React.FC<SpinnerProps> = ({
     secondary: 'text-secondary-600',
     white: 'text-white'
   };
-  return <div className={inline ? 'inline-flex' : 'flex justify-center'}>
+  return <div className={`${inline ? 'inline-flex' : 'flex justify-center'} ${className}`}>
       <svg className={`animate-spin ${sizeClasses[size]} ${colorClasses[color]}`} fill="none" viewBox="0 0 24 24">
         <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
         <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
@@ -172,7 +173,8 @@ export const Input: React.FC<InputProps> = ({
   error,
   addonBefore,
   required = false,
-  className = ''
+  className = '',
+  disabled = false
 }) => {
   return <div className={className}>
       {label && <label htmlFor={id} className="block text-sm font-medium text-secondary-700 mb-1">
@@ -182,7 +184,7 @@ export const Input: React.FC<InputProps> = ({
         {addonBefore && <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
             <span className="text-secondary-500 text-sm">{addonBefore}</span>
           </div>}
-        <input id={id} type={type} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} className={`
+        <input id={id} disabled={disabled} type={type} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} className={`
             block w-full px-3 py-2 border rounded-md shadow-sm placeholder-secondary-400 focus:outline-none focus:ring-1 focus:ring-primary-500 focus:border-primary-500
             ${addonBefore ? 'pl-10' : ''}
             ${error ? 'border-red-300' : 'border-secondary-300'}
@@ -200,13 +202,15 @@ export const Select: React.FC<SelectProps> = ({
   options,
   error,
   required = false,
-  className = ''
+  className = '',
+  id,
+  disabled = false
 }) => {
   return <div className={className}>
       {label && <label className="block text-sm font-medium text-secondary-700 mb-1">
           {label} {required && <span className="text-red-500">*</span>}
         </label>}
-      <select value={value} onChange={e => onChange(e.target.value)} className={`
+      <select id={id} disabled={disabled} value={value} onChange={e => onChange(e.target.value)} className={`
           block w-full px-3 py-2 border rounded-md shadow-sm focus:outline-none focus:ring-1 focus:ring-primary-500 focus:border-primary-500
           ${error ? 'border-red-300' : 'border-secondary-300'}
         `}>

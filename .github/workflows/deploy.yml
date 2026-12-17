@@ -1,0 +1,207 @@
+name: CI/CD
+
+# Pipeline
+#   pull_request → verify → preview   (temporary preview URL commented on the PR)
+#   push to main → verify → deploy-hosting → smoke-test
+#                         → deploy-firestore  (indexes, only when firestore.indexes.json changed)
+#   manual run   → same as push; can also deploy Firestore security rules (opt-in)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_firestore_indexes:
+        description: Deploy Firestore indexes
+        type: boolean
+        default: true
+      deploy_firestore_rules:
+        description: Deploy Firestore security rules (overwrites the rules in the Firebase console)
+        type: boolean
+        default: false
+
+env:
+  NODE_VERSION: '22'
+  FIREBASE_PROJECT_ID: joyful-stock-manager
+  FIREBASE_TOOLS_VERSION: '13.35.1'
+  LIVE_URL: https://joyful-stock-manager.web.app
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, typecheck & build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: verify-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_ADMIN_SECRET: ${{ secrets.VITE_ADMIN_SECRET }}
+
+      # Fail fast if a secret was missing: Firebase config would be baked in as "undefined"
+      - name: Check build output
+        run: |
+          test -f dist/index.html || { echo "::error::dist/index.html missing"; exit 1; }
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ github.event.pull_request.head.repo.full_name }}" = "${{ github.repository }}" ]; then
+            grep -rq "${{ env.FIREBASE_PROJECT_ID }}" dist/ || { echo "::error::Firebase project id not found in bundle. Are the VITE_FIREBASE_* secrets set?"; exit 1; }
+          fi
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          retention-days: 7
+
+  # Preview channel per PR (skipped for forks, which have no access to secrets)
+  preview:
+    name: Deploy PR preview
+    needs: verify
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Deploy to preview channel
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JOYFUL_STOCK_MANAGER }}
+          projectId: ${{ env.FIREBASE_PROJECT_ID }}
+          expires: 7d
+
+  deploy-hosting:
+    name: Deploy to production
+    needs: verify
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ env.LIVE_URL }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Deploy to live channel
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JOYFUL_STOCK_MANAGER }}
+          projectId: ${{ env.FIREBASE_PROJECT_ID }}
+          channelId: live
+
+  smoke-test:
+    name: Smoke test production
+    needs: deploy-hosting
+    runs-on: ubuntu-latest
+    steps:
+      # The app uses hash routes (/#/auth), so the server only ever serves the root page
+      - name: Check live site responds
+        run: |
+          for i in 1 2 3 4 5; do
+            body=$(curl -fsSL --max-time 15 "$LIVE_URL/" || true)
+            if echo "$body" | grep -q 'id="root"'; then
+              echo "Live site OK"
+              exit 0
+            fi
+            echo "Attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          echo "::error::$LIVE_URL did not serve the app"
+          exit 1
+
+  deploy-firestore:
+    name: Deploy Firestore config
+    needs: verify
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-firestore
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide what to deploy
+        id: plan
+        run: |
+          targets=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            [ "${{ inputs.deploy_firestore_indexes }}" = "true" ] && targets="firestore:indexes"
+            [ "${{ inputs.deploy_firestore_rules }}" = "true" ] && targets="${targets:+$targets,}firestore:rules"
+          else
+            before="${{ github.event.before }}"
+            if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$before" 2>/dev/null; then
+              before="HEAD~1"
+            fi
+            if git diff --name-only "$before" HEAD | grep -qx 'firestore.indexes.json'; then
+              targets="firestore:indexes"
+            fi
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "Firestore targets: ${targets:-none}"
+
+      - uses: actions/setup-node@v4
+        if: steps.plan.outputs.targets != ''
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Deploy ${{ steps.plan.outputs.targets }}
+        if: steps.plan.outputs.targets != ''
+        env:
+          SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JOYFUL_STOCK_MANAGER }}
+        run: |
+          creds="$RUNNER_TEMP/gcp-key.json"
+          printf '%s' "$SERVICE_ACCOUNT" > "$creds"
+          export GOOGLE_APPLICATION_CREDENTIALS="$creds"
+          npx --yes firebase-tools@${FIREBASE_TOOLS_VERSION} deploy \
+            --only "${{ steps.plan.outputs.targets }}" \
+            --project "$FIREBASE_PROJECT_ID" \
+            --non-interactive
+          rm -f "$creds"

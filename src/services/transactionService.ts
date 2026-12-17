@@ -1,317 +1,235 @@
-import { 
-  collection, 
-  getDocs, 
-  query, 
-  where, 
+// Transaction reads are kept small for the Firebase free plan (50k reads/day):
+// every query is bounded (one item's latest N, one day, a date range, the latest 10).
+// Only an explicit export or the one-time stats rebuild reads the whole collection.
+
+import {
+  collection,
+  getDocs,
+  query,
+  where,
   orderBy,
+  limit as limitTo,
   doc,
-  getDoc,
-  updateDoc,
-  deleteDoc,
-  serverTimestamp
+  serverTimestamp,
+  runTransaction,
+  Timestamp
 } from 'firebase/firestore';
-import { StockTransaction, TransactionType, DailyTransaction } from '../types';
-import { getFirebase, COLLECTIONS, timestampToISO } from '../utils/firebaseUtils';
+import { StockItem, StockTransaction, TransactionType } from '../types';
+import { getFirebase, COLLECTIONS, timestampToISO, toStockItem, invalidateTransactionCache, reportFirestoreError } from '../utils/firebaseUtils';
 import { cache, CACHE_KEYS, CACHE_TTL } from '../utils/cache';
+import { applyMovement, readStats, statsFields } from '../utils/stockStats';
+import { itemsStore } from './itemsStore';
+import { logger } from '../utils/logger';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const toTransaction = (id: string, data: any): StockTransaction => ({
+  id,
+  stockItemId: data.stockItemId,
+  type: data.type,
+  quantity: data.quantity,
+  previousQuantity: data.previousQuantity,
+  newQuantity: data.newQuantity,
+  reason: data.reason,
+  createdBy: data.createdBy,
+  createdAt: timestampToISO(data.createdAt)
+});
+
+const newestFirst = (a: StockTransaction, b: StockTransaction) =>
+  new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+
+const transactionsCol = () => collection(getFirebase().db, COLLECTIONS.STOCK_TRANSACTIONS);
+
+export interface ZReport {
+  date: string;
+  totalStockIn: number;
+  totalStockOut: number;
+  stockInTransactions: number;
+  stockOutTransactions: number;
+  transactions: Array<StockTransaction & { itemName: string }>;
+}
 
 export const transactionService = {
-  // Get transactions
-  async getTransactions(stockItemId?: string): Promise<StockTransaction[]> {
+  /** Latest `max` transactions of one item, newest first. */
+  async getItemTransactions(stockItemId: string, max: number = 100): Promise<StockTransaction[]> {
+    const cacheKey = CACHE_KEYS.TRANSACTIONS_BY_ITEM(stockItemId);
+    const cached = cache.get<StockTransaction[]>(cacheKey);
+    if (cached) return cached;
+
     try {
-      // Determine cache key based on whether we're filtering by item
-      const cacheKey = stockItemId 
-        ? CACHE_KEYS.TRANSACTIONS_BY_ITEM(stockItemId)
-        : CACHE_KEYS.TRANSACTIONS;
-
-      // Check cache first
-      const cachedTransactions = cache.get<StockTransaction[]>(cacheKey);
-      if (cachedTransactions) {
-        return cachedTransactions;
+      let transactions: StockTransaction[];
+      try {
+        // Uses the composite index (stockItemId ASC, createdAt DESC) from firestore.indexes.json
+        const snapshot = await getDocs(query(transactionsCol(), where('stockItemId', '==', stockItemId), orderBy('createdAt', 'desc'), limitTo(max)));
+        transactions = snapshot.docs.map(d => toTransaction(d.id, d.data()));
+      } catch (indexError) {
+        if ((indexError as { code?: string }).code !== 'failed-precondition') throw indexError;
+        // Index not deployed yet: equality-only query (reads all of this item's transactions)
+        logger.warn('Composite index missing; deploy firestore indexes to cut reads.', indexError);
+        const snapshot = await getDocs(query(transactionsCol(), where('stockItemId', '==', stockItemId)));
+        transactions = snapshot.docs.map(d => toTransaction(d.id, d.data())).sort(newestFirst).slice(0, max);
       }
-
-      // If not in cache, fetch from Firebase
-      let q;
-      if (stockItemId) {
-        q = query(
-          collection(getFirebase().db, COLLECTIONS.STOCK_TRANSACTIONS),
-          where('stockItemId', '==', stockItemId),
-          orderBy('createdAt', 'desc')
-        );
-      } else {
-        q = query(
-          collection(getFirebase().db, COLLECTIONS.STOCK_TRANSACTIONS),
-          orderBy('createdAt', 'desc')
-        );
-      }
-
-      const querySnapshot = await getDocs(q);
-      const transactions = querySnapshot.docs.map(doc => {
-        const data = doc.data() as any;
-        return {
-          id: doc.id,
-          stockItemId: data.stockItemId,
-          type: data.type,
-          quantity: data.quantity,
-          previousQuantity: data.previousQuantity,
-          newQuantity: data.newQuantity,
-          reason: data.reason,
-          createdBy: data.createdBy,
-          createdAt: timestampToISO(data.createdAt)
-        };
-      });
-
-      // Cache the results for 3 minutes (shorter TTL since transactions change frequently)
-      cache.set(cacheKey, transactions, CACHE_TTL.SHORT, undefined, true);
-      
+      cache.set(cacheKey, transactions, CACHE_TTL.SHORT);
       return transactions;
     } catch (error) {
-      console.error('Error getting transactions:', error);
+      logger.error('Error getting item transactions:', error);
+      reportFirestoreError(error);
       return [];
     }
   },
 
-  // Get daily transactions
-  async getDailyTransactions(days: number = 7): Promise<DailyTransaction[]> {
+  /** The most recent `count` transactions across all items. */
+  async getRecentTransactions(count: number = 10): Promise<StockTransaction[]> {
     try {
-      // Check cache first
-      const cacheKey = CACHE_KEYS.DAILY_TRANSACTIONS(days);
-      const cachedData = cache.get<DailyTransaction[]>(cacheKey);
-      if (cachedData) {
-        return cachedData;
-      }
-
-      // If not in cache, compute from getTransactions (which has its own caching)
-      const transactions = await this.getTransactions();
-      
-      const dailyData: Record<string, DailyTransaction> = {};
-      const today = new Date();
-      
-      for (let i = 0; i < days; i++) {
-        const date = new Date(today);
-        date.setDate(date.getDate() - i);
-        const dateKey = date.toISOString().split('T')[0];
-        
-        dailyData[dateKey] = {
-          date: dateKey,
-          stockInCount: 0,
-          stockOutCount: 0,
-          totalStockIn: 0,
-          totalStockOut: 0
-        };
-      }
-      
-      transactions.forEach(transaction => {
-        const dateKey = transaction.createdAt.split('T')[0];
-        if (dailyData[dateKey]) {
-          if (transaction.type === TransactionType.STOCK_IN) {
-            dailyData[dateKey].stockInCount++;
-            dailyData[dateKey].totalStockIn += transaction.quantity;
-          } else if (transaction.type === TransactionType.STOCK_OUT) {
-            dailyData[dateKey].stockOutCount++;
-            dailyData[dateKey].totalStockOut += transaction.quantity;
-          }
-        }
-      });
-      
-      const result = Object.values(dailyData).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      // Cache the results for 5 minutes
-      cache.set(cacheKey, result, CACHE_TTL.MEDIUM, undefined, true);
-      
-      return result;
+      const snapshot = await getDocs(query(transactionsCol(), orderBy('createdAt', 'desc'), limitTo(count)));
+      return snapshot.docs.map(d => toTransaction(d.id, d.data()));
     } catch (error) {
-      console.error('Error getting daily transactions:', error);
+      logger.error('Error getting recent transactions:', error);
+      reportFirestoreError(error);
       return [];
     }
   },
 
-  // Get transactions by date
-  async getTransactionsByDate(date: string): Promise<StockTransaction[]> {
+  /** Transactions with createdAt in [start, end], newest first. Reads only that period. */
+  async getTransactionsInRange(start: Date, end: Date): Promise<StockTransaction[]> {
+    const snapshot = await getDocs(query(
+      transactionsCol(),
+      where('createdAt', '>=', Timestamp.fromDate(start)),
+      where('createdAt', '<=', Timestamp.fromDate(end)),
+      orderBy('createdAt', 'desc')
+    ));
+    return snapshot.docs.map(d => toTransaction(d.id, d.data()));
+  },
+
+  /** Every transaction. Expensive on the free plan: only for exports and the one-time stats rebuild. */
+  async getAllTransactions(): Promise<StockTransaction[]> {
     try {
-      // Check cache first
-      const cacheKey = `transactions_by_date_${date}`;
-      const cachedTransactions = cache.get<StockTransaction[]>(cacheKey);
-      if (cachedTransactions) {
-        return cachedTransactions;
-      }
-
-      // If not in cache, filter from getTransactions (which has its own caching)
-      const transactions = await this.getTransactions();
-      
-      const filteredTransactions = transactions.filter(transaction => {
-        const transactionDate = transaction.createdAt.split('T')[0];
-        return transactionDate === date;
-      });
-
-      // Cache the results for 5 minutes
-      cache.set(cacheKey, filteredTransactions, CACHE_TTL.MEDIUM, undefined, true);
-      
-      return filteredTransactions;
+      const snapshot = await getDocs(query(transactionsCol(), orderBy('createdAt', 'desc')));
+      return snapshot.docs.map(d => toTransaction(d.id, d.data()));
     } catch (error) {
-      console.error('Error getting transactions by date:', error);
-      return [];
+      reportFirestoreError(error);
+      throw error;
     }
   },
 
-  // Get daily Z-report
-  async getDailyZReport(date: string) {
+  /** Z-report for one local day (reads only that day's transactions). */
+  async getDailyZReport(date: string): Promise<ZReport> {
+    const cacheKey = CACHE_KEYS.Z_REPORT(date);
+    const cached = cache.get<ZReport>(cacheKey);
+    if (cached) return cached;
+
+    const empty: ZReport = { date, totalStockIn: 0, totalStockOut: 0, stockInTransactions: 0, stockOutTransactions: 0, transactions: [] };
     try {
-      // Check cache first
-      const cacheKey = CACHE_KEYS.Z_REPORT(date);
-      const cachedReport = cache.get(cacheKey);
-      if (cachedReport) {
-        return cachedReport;
-      }
+      const [y, m, d] = date.split('-').map(Number);
+      const start = new Date(y, m - 1, d, 0, 0, 0, 0);
+      const end = new Date(y, m - 1, d, 23, 59, 59, 999);
+      const [transactions, items] = await Promise.all([this.getTransactionsInRange(start, end), itemsStore.getAll()]);
+      const names: Record<string, string> = Object.fromEntries(items.map(i => [i.id, i.name]));
 
-      // If not in cache, compute from other methods (which have their own caching)
-      const transactions = await this.getTransactionsByDate(date);
-      
-      // Import stock service to get item names
-      const { stockService } = await import('./stockService');
-      const items = await stockService.getAllItems();
-
-      const report = {
-        date,
-        totalStockIn: 0,
-        totalStockOut: 0,
-        stockInTransactions: 0,
-        stockOutTransactions: 0,
-        transactions: transactions.map(transaction => {
-          const item = items.find(i => i.id === transaction.stockItemId);
-          return {
-            ...transaction,
-            itemName: item?.name || 'Unknown Item'
-          };
-        })
+      const report: ZReport = {
+        ...empty,
+        transactions: transactions.map(t => ({ ...t, itemName: names[t.stockItemId] || 'Unknown Item' }))
       };
-
-      transactions.forEach(transaction => {
-        if (transaction.type === TransactionType.STOCK_IN) {
-          report.totalStockIn += transaction.quantity;
+      transactions.forEach(t => {
+        if (t.type === TransactionType.STOCK_IN) {
+          report.totalStockIn += t.quantity;
           report.stockInTransactions++;
-        } else if (transaction.type === TransactionType.STOCK_OUT) {
-          report.totalStockOut += transaction.quantity;
+        } else if (t.type === TransactionType.STOCK_OUT) {
+          report.totalStockOut += t.quantity;
           report.stockOutTransactions++;
         }
       });
 
-      // Cache the results for 10 minutes (Z-reports don't change once generated)
-      cache.set(cacheKey, report, CACHE_TTL.LONG, undefined, true);
-      
+      cache.set(cacheKey, report, CACHE_TTL.SHORT);
       return report;
     } catch (error) {
-      console.error('Error getting daily Z-report:', error);
-      return {
-        date,
-        totalStockIn: 0,
-        totalStockOut: 0,
-        stockInTransactions: 0,
-        stockOutTransactions: 0,
-        transactions: []
-      };
+      logger.error('Error getting daily Z-report:', error);
+      reportFirestoreError(error);
+      return empty;
     }
   },
 
-  // Update transaction
-  async updateTransaction(transactionId: string, updates: { quantity?: number; reason?: string; createdAt?: Date }, userId: string): Promise<void> {
+  /**
+   * Edit a transaction. A quantity change also corrects the item's current quantity, sales count
+   * and stats; a date change moves it between days in the stats. All in one Firestore transaction.
+   * `createdAt` only changes when provided. Returns the updated item when it was touched.
+   */
+  async updateTransaction(transactionId: string, updates: { quantity?: number; reason?: string; createdAt?: Date }, userId: string): Promise<StockItem | null> {
     try {
-      const transactionRef = doc(getFirebase().db, COLLECTIONS.STOCK_TRANSACTIONS, transactionId);
-      const transactionDoc = await getDoc(transactionRef);
-      
-      if (!transactionDoc.exists()) {
-        throw new Error('Transaction not found');
-      }
+      const db = getFirebase().db;
+      const transactionRef = doc(db, COLLECTIONS.STOCK_TRANSACTIONS, transactionId);
+      const now = new Date();
 
-      const currentData = transactionDoc.data();
-      const updateData: any = {};
+      const result = await runTransaction(db, async (tx) => {
+        const transactionDoc = await tx.get(transactionRef);
+        if (!transactionDoc.exists()) throw new Error('Transaction not found');
 
-      // Only update fields that are provided
-      if (updates.quantity !== undefined) updateData.quantity = updates.quantity;
-      if (updates.reason !== undefined) updateData.reason = updates.reason;
-      if (updates.createdAt !== undefined) updateData.createdAt = new Date(updates.createdAt);
+        const current = toTransaction(transactionDoc.id, transactionDoc.data());
+        const oldQty = current.quantity ?? 0;
+        const newQty = updates.quantity ?? oldQty;
+        const quantityDelta = newQty - oldQty;
 
-      // Add audit trail
-      updateData.lastModifiedBy = userId;
-      updateData.lastModifiedAt = serverTimestamp();
-
-      // Get old date (before update)
-      let oldDateKey: string | null = null;
-      if (currentData.createdAt && typeof currentData.createdAt.toDate === 'function') {
-        oldDateKey = currentData.createdAt.toDate().toISOString().split('T')[0];
-      } else if (typeof currentData.createdAt === 'string') {
-        oldDateKey = new Date(currentData.createdAt).toISOString().split('T')[0];
-      }
-
-      await updateDoc(transactionRef, updateData);
-
-      // Invalidate transaction-related caches
-      cache.delete(CACHE_KEYS.TRANSACTIONS);
-      cache.delete(CACHE_KEYS.TRANSACTIONS_BY_ITEM(currentData.stockItemId));
-      cache.delete(CACHE_KEYS.DAILY_TRANSACTIONS(7));
-      cache.delete(CACHE_KEYS.DAILY_TRANSACTIONS(30));
-      
-      // Invalidate Z-report cache for both old and new transaction dates
-      if (updates.createdAt) {
-        const newDateKey = updates.createdAt.toISOString().split('T')[0];
-        if (oldDateKey && oldDateKey !== newDateKey) {
-          cache.delete(CACHE_KEYS.Z_REPORT(oldDateKey));
+        let stockDelta = 0;
+        let salesDelta = 0;
+        let direction = 1;
+        if (current.type === TransactionType.STOCK_IN) {
+          stockDelta = quantityDelta;
+        } else if (current.type === TransactionType.STOCK_OUT) {
+          direction = -1;
+          stockDelta = -quantityDelta;
+          salesDelta = quantityDelta;
+        } else if (current.type === TransactionType.ADJUSTMENT) {
+          direction = (current.newQuantity ?? 0) >= (current.previousQuantity ?? 0) ? 1 : -1;
+          stockDelta = direction * quantityDelta;
         }
-        cache.delete(CACHE_KEYS.Z_REPORT(newDateKey));
-      } else if (oldDateKey) {
-        cache.delete(CACHE_KEYS.Z_REPORT(oldDateKey));
-      }
 
+        const newDate = updates.createdAt ?? new Date(current.createdAt);
+        const newNewQuantity = typeof current.previousQuantity === 'number'
+          ? current.previousQuantity + direction * newQty
+          : current.newQuantity;
+        const statsChange = quantityDelta !== 0 || (updates.createdAt !== undefined && newDate.getTime() !== new Date(current.createdAt).getTime());
+
+        // Reads must come before writes in a Firestore transaction
+        const itemRef = doc(db, COLLECTIONS.STOCK_ITEMS, current.stockItemId);
+        const itemDoc = statsChange ? await tx.get(itemRef) : null;
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const updateData: Record<string, any> = { lastModifiedBy: userId, lastModifiedAt: serverTimestamp() };
+        if (updates.quantity !== undefined) {
+          updateData.quantity = newQty;
+          if (typeof current.previousQuantity === 'number') updateData.newQuantity = newNewQuantity;
+        }
+        if (updates.reason !== undefined) updateData.reason = updates.reason;
+        if (updates.createdAt !== undefined) updateData.createdAt = new Date(updates.createdAt);
+
+        let updatedItem: StockItem | null = null;
+        if (itemDoc && itemDoc.exists()) {
+          const itemData = itemDoc.data();
+          const currentQuantity: number = itemData.quantity ?? 0;
+          const newItemQuantity = currentQuantity + stockDelta;
+          if (newItemQuantity < 0) {
+            throw new Error(`Cannot change quantity: item would go below zero (currently ${currentQuantity} in stock)`);
+          }
+          const salesCount = Math.max(0, (itemData.salesCount || 0) + salesDelta);
+
+          // Remove the old version of the movement from the stats, then add the new one
+          let stats = applyMovement(readStats(itemData), { ...current, date: current.createdAt }, -1, now);
+          stats = applyMovement(stats, { ...current, quantity: newQty, newQuantity: newNewQuantity, date: newDate }, 1, now);
+          const fields = statsFields(stats);
+
+          tx.update(itemRef, { quantity: newItemQuantity, salesCount, lastUpdated: serverTimestamp(), ...fields });
+          updatedItem = toStockItem(itemDoc.id, { ...itemData, ...fields, quantity: newItemQuantity, salesCount, lastUpdated: now.toISOString() });
+        }
+
+        tx.update(transactionRef, updateData);
+        return { updatedItem, stockItemId: current.stockItemId };
+      });
+
+      invalidateTransactionCache(result.stockItemId);
+      return result.updatedItem;
     } catch (error) {
-      console.error('Error updating transaction:', error);
-      throw error;
-    }
-  },
-
-  // Delete transaction
-  async deleteTransaction(transactionId: string, userId: string): Promise<{ transaction: StockTransaction; stockItemId: string; type: TransactionType; quantity: number }> {
-    try {
-      const transactionRef = doc(getFirebase().db, COLLECTIONS.STOCK_TRANSACTIONS, transactionId);
-      const transactionDoc = await getDoc(transactionRef);
-      
-      if (!transactionDoc.exists()) {
-        throw new Error('Transaction not found');
-      }
-
-      const transactionData = transactionDoc.data();
-      const transaction: StockTransaction = {
-        id: transactionDoc.id,
-        stockItemId: transactionData.stockItemId,
-        type: transactionData.type,
-        quantity: transactionData.quantity,
-        previousQuantity: transactionData.previousQuantity,
-        newQuantity: transactionData.newQuantity,
-        reason: transactionData.reason,
-        createdBy: transactionData.createdBy,
-        createdAt: timestampToISO(transactionData.createdAt)
-      };
-
-      // Delete the transaction
-      await deleteDoc(transactionRef);
-
-      // Invalidate transaction-related caches
-      cache.delete(CACHE_KEYS.TRANSACTIONS);
-      cache.delete(CACHE_KEYS.TRANSACTIONS_BY_ITEM(transaction.stockItemId));
-      cache.delete(CACHE_KEYS.DAILY_TRANSACTIONS(7));
-      cache.delete(CACHE_KEYS.DAILY_TRANSACTIONS(30));
-      
-      // Invalidate Z-report cache for the transaction date
-      const transactionDate = new Date(transaction.createdAt).toISOString().split('T')[0];
-      cache.delete(CACHE_KEYS.Z_REPORT(transactionDate));
-
-      return {
-        transaction,
-        stockItemId: transaction.stockItemId,
-        type: transaction.type,
-        quantity: transaction.quantity
-      };
-    } catch (error) {
-      console.error('Error deleting transaction:', error);
+      logger.error('Error updating transaction:', error);
+      reportFirestoreError(error);
       throw error;
     }
   }
-}; 
+};

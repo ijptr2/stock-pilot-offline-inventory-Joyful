@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useAuth } from './App';
 import { Button, Input, Card, Spinner } from './components';
 import { APP_NAME } from './constants';
+import { logger } from './utils/logger';
 
 const AuthPage: React.FC = () => {
   const { login, isAuthOperationLoading } = useAuth();
@@ -24,7 +25,7 @@ const AuthPage: React.FC = () => {
         setError('Invalid username or password');
       }
     } catch (err) {
-      console.error('Login error:', err);
+      logger.error('Login error:', err);
       setError('An error occurred during login. Please try again.');
     }
   };

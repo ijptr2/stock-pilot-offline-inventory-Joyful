@@ -24,7 +24,8 @@ export default tseslint.config(
         { allowConstantExport: true },
       ],
       "@typescript-eslint/no-unused-vars": "off",
-      // Disallow console usage to avoid leaking info in logs
+      "@typescript-eslint/no-explicit-any": "warn",
+      // Disallow console usage to avoid leaking info in logs; use src/utils/logger.ts
       "no-console": "error",
     },
   }
