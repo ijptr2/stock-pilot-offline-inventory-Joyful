@@ -674,7 +674,7 @@ const UserManagementPage: React.FC = () => {
                   </p>
                   {currentUser?.id === deletingUser?.id && (
                     <p className="mt-2 font-medium">
-                      ⚠️ Warning: You are about to delete your own account. You will be logged out immediately.
+                      Warning: you are about to delete your own account. You will be logged out immediately.
                     </p>
                   )}
                 </div>

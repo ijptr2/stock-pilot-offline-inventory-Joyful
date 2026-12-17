@@ -2,6 +2,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import './index.css';
 
 // In production, also silence console output from libraries (e.g. the Firebase SDK).
 // App code logs through utils/logger, which is already silent in production.

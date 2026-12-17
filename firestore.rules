@@ -148,6 +148,20 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
     
+    // Import containers (drafts and received shipments). ADMIN and USER manage them,
+    // the same roles that can add and edit stock items in the app.
+    match /containers/{containerId} {
+      function canManageImports() {
+        return isAuthenticated() &&
+               exists(/databases/$(database)/documents/user_roles/$(request.auth.uid)) &&
+               get(/databases/$(database)/documents/user_roles/$(request.auth.uid)).data.role in ['ADMIN', 'USER'];
+      }
+      allow read: if isAuthenticated();
+      allow create, update: if canManageImports();
+      // Only drafts can be deleted; received containers are the import history
+      allow delete: if canManageImports() && resource.data.status == 'DRAFT';
+    }
+
     // Cache collection (if you decide to use server-side caching)
     match /cache/{cacheId} {
       // Allow read for all authenticated users

@@ -9,7 +9,8 @@ export const COLLECTIONS = {
   USERS: 'users',
   USERNAME_MAPPING: 'username_mapping',
   STOCK_ITEMS: 'stock_items',
-  STOCK_TRANSACTIONS: 'stock_transactions'
+  STOCK_TRANSACTIONS: 'stock_transactions',
+  CONTAINERS: 'containers'
 } as const;
 
 // Helper function to get Firebase services
